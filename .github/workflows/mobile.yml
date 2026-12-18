@@ -1,0 +1,51 @@
+name: Mobile app
+
+on:
+  push:
+    paths: ["mobile/**", ".github/workflows/mobile.yml"]
+  pull_request:
+    paths: ["mobile/**", ".github/workflows/mobile.yml"]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.50.3"
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: dart format --output=none --set-exit-if-changed lib test
+      - run: flutter analyze
+      - run: flutter test
+
+  apk:
+    needs: check
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.50.3"
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      # Debug-signed test build pointed at production. A store build needs the
+      # upload key (see mobile/README.md) and is not made here yet.
+      - run: flutter build apk --release --dart-define-from-file=config/prod.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qalifleet-apk
+          path: mobile/build/app/outputs/flutter-apk/app-release.apk

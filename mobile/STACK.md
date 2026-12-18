@@ -117,9 +117,10 @@ To add:
 
 | Item | State |
 |---|---|
-| Mobile auth (1), `withMobileTenant` (2), OpenAPI (8) | Built in qali-suite on branch `claude/fleet-mobile-backend`, with tests. Not on GitHub yet: pushes to qali-suite are refused until the Claude GitHub App is installed for it. Guide: `docs/MOBILE-API.md` in qali-suite. |
+| Mobile auth (1), `withMobileTenant` (2), OpenAPI (8) | In qali-suite on branch `feat/mobile-sign-in`, with tests. Guide: `docs/MOBILE-API.md` in qali-suite. `npm run mobile:dev-phone` registers a test phone until the web screens exist. |
+| App foundation (phase 1, part) | In `mobile/`: Flutter 3.50.3 app with company-phone enrolment, driver PIN sign-in, personal password sign-in, token refresh, offline start, home screen. 25 unit and widget tests, plus `test/live` run against a real server. CI in `.github/workflows/mobile.yml`. How to run: `mobile/README.md`. |
 | Fleet phase-1 patch | Blocked on unpushed qali-suite work. See `erp/README.md`. |
-| Everything else above | Not started. |
+| Everything else above | Not started. Still to do in the foundation: Drift outbox and sync, the generated API client, Sentry, FCM. |
 
 The sign-in model as built: a **shared** phone is registered on the web and
 enrolled with a one-time code; drivers then sign in on it with a 4–6 digit PIN
