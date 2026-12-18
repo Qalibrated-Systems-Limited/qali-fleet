@@ -1,0 +1,503 @@
+From 71224199e1bf7c7e4ba5460cba6e2a474455404c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 07:22:48 +0000
+Subject: [PATCH] PR/MRF: every form's first approver is a manager the
+ requester picks
+
+Generalises the earlier technician-only Technical-Manager step. Now EVERY
+purchase request and material requisition, whoever raises it, must name a
+first-approver manager chosen from all managerial roles (Manager, Project
+Manager, Overall PM, Technical Manager, Procurement Manager). That manager
+(or an admin) approves first, then the normal chain continues:
+  PR:  manager -> Overall PM -> Procurement -> MD
+  MRF: manager -> CFO -> MD
+Petty cash already works this way (creator picks a line manager -> CFO -> MD).
+
+- roles: LINE_MANAGER_ROLES (all managers) + canBeFirstApprover; PETTY_LINE_MANAGER_ROLES now aliases it
+- POST requires & validates the chosen manager for all PR/MRF creators; first stage always PENDING_TM
+- first-approver endpoint returns all managers (no longer TM-only / docType-split)
+- list/detail/PDF visibility: any assigned first approver sees their forms
+- approve/decline at PENDING_TM gated to the assigned manager (admin backstop); stage labelled 'Manager'
+- UI (PR + MRF): required 'Manager to approve first' picker for everyone, 'Awaiting manager' status, assigned name shown
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01DYE43PxTb63Gb5FAWXQrac
+---
+ .../api/purchase-requests/[id]/mrf/route.js   | 14 +++--
+ src/app/api/purchase-requests/[id]/route.js   | 28 +++++-----
+ src/app/api/purchase-requests/route.js        | 51 +++++++++----------
+ .../technical-managers/route.js               |  8 +--
+ src/components/MrfForms.jsx                   | 39 +++++++-------
+ src/components/PurchaseRequests.jsx           | 39 +++++++-------
+ src/lib/roles.js                              | 11 +++-
+ 7 files changed, 92 insertions(+), 98 deletions(-)
+
+diff --git a/src/app/api/purchase-requests/[id]/mrf/route.js b/src/app/api/purchase-requests/[id]/mrf/route.js
+index d476693..1ead947 100644
+--- a/src/app/api/purchase-requests/[id]/mrf/route.js
++++ b/src/app/api/purchase-requests/[id]/mrf/route.js
+@@ -22,14 +22,12 @@ export async function GET(req, { params }) {
+   const request = await prisma.purchaseRequest.findUnique({ where: { id: params.id } });
+   if (!request) return Response.json({ error: "Request not found." }, { status: 404 });
+   if (!canReview(user) && request.requestedById !== user.sub) {
+-    // A Technical Manager may also view a request assigned to them or raised by a technician.
+-    let allowed = false;
+-    if (rolesOf(user).includes("TECHNICAL_MANAGER")) {
+-      if (request.technicalManagerId && request.technicalManagerId === user.sub) allowed = true;
+-      else if (request.requestedById) {
+-        const reqUser = await prisma.user.findUnique({ where: { id: request.requestedById }, select: { roles: true } });
+-        allowed = !!reqUser && (reqUser.roles || []).includes("TECHNICIAN");
+-      }
++    // The chosen first approver may view a form assigned to them; a Technical
++    // Manager may also view a technician-raised one.
++    let allowed = request.technicalManagerId && request.technicalManagerId === user.sub;
++    if (!allowed && rolesOf(user).includes("TECHNICAL_MANAGER") && request.requestedById) {
++      const reqUser = await prisma.user.findUnique({ where: { id: request.requestedById }, select: { roles: true } });
++      allowed = !!reqUser && (reqUser.roles || []).includes("TECHNICIAN");
+     }
+     if (!allowed) return Response.json({ error: "Not allowed." }, { status: 403 });
+   }
+diff --git a/src/app/api/purchase-requests/[id]/route.js b/src/app/api/purchase-requests/[id]/route.js
+index 96e08ed..16f27fa 100644
+--- a/src/app/api/purchase-requests/[id]/route.js
++++ b/src/app/api/purchase-requests/[id]/route.js
+@@ -42,16 +42,13 @@ export async function GET(_req, { params }) {
+   if (!canCreate(user)) return Response.json({ error: "Not allowed." }, { status: 403 });
+   const pr = await prisma.purchaseRequest.findUnique({ where: { id: params.id } });
+   if (!pr) return Response.json({ error: "Request not found." }, { status: 404 });
+-  // Reviewers and the requester may read it. A Technical Manager may also read a
+-  // request assigned to them or raised by a technician.
++  // Reviewers and the requester may read it. The chosen first approver may read a
++  // form assigned to them; a Technical Manager may also read a technician-raised one.
+   if (!canReview(user) && pr.requestedById !== user.sub) {
+-    let allowed = false;
+-    if (rolesOf(user).includes("TECHNICAL_MANAGER")) {
+-      if (pr.technicalManagerId && pr.technicalManagerId === user.sub) allowed = true;
+-      else if (pr.requestedById) {
+-        const reqUser = await prisma.user.findUnique({ where: { id: pr.requestedById }, select: { roles: true } });
+-        allowed = !!reqUser && (reqUser.roles || []).includes("TECHNICIAN");
+-      }
++    let allowed = pr.technicalManagerId && pr.technicalManagerId === user.sub;
++    if (!allowed && rolesOf(user).includes("TECHNICAL_MANAGER") && pr.requestedById) {
++      const reqUser = await prisma.user.findUnique({ where: { id: pr.requestedById }, select: { roles: true } });
++      allowed = !!reqUser && (reqUser.roles || []).includes("TECHNICIAN");
+     }
+     if (!allowed) return Response.json({ error: "Not allowed." }, { status: 403 });
+   }
+@@ -94,21 +91,22 @@ export async function PATCH(req, { params }) {
+     return Response.json({ ok: true, status: updated.status });
+   }
+ 
+-  // Technician-request first stage: the selected Technical Manager (or admin)
+-  // checks it, then it enters the normal chain.
++  // First-approver stage: the manager the requester picked (or an admin) checks
++  // it, then it enters the normal chain (PR -> Overall PM, MRF -> CFO).
++  const firstApproverLabel = "Manager";
+   if (action === "approve" && pr.status === "PENDING_TM") {
+-    if (!canTechApprovePr(pr, user.sub, user)) return Response.json({ error: "Only the technical manager assigned to this request can check it." }, { status: 403 });
++    if (!canTechApprovePr(pr, user.sub, user)) return Response.json({ error: `Only the ${firstApproverLabel.toLowerCase()} assigned to check this ${docLabel.toLowerCase()} can sign it off.` }, { status: 403 });
+     const next = afterTechStage(pr.docType);
+     const updated = await prisma.purchaseRequest.update({ where: { id: pr.id }, data: { status: next, techApprovedByName: user.name, techApprovedById: user.sub || null, techApprovedAt: now } });
+-    await recordAudit({ actor: user, action: "APPROVE", entity: "PURCHASE_REQUEST", entityId: pr.number, summary: `${docLabel} ${pr.number} checked by ${user.name} (Technical Manager)` });
++    await recordAudit({ actor: user, action: "APPROVE", entity: "PURCHASE_REQUEST", entityId: pr.number, summary: `${docLabel} ${pr.number} checked by ${user.name} (${firstApproverLabel})` });
+     return Response.json({ ok: true, status: updated.status });
+   }
+   if (action === "decline" && pr.status === "PENDING_TM") {
+-    if (!canTechApprovePr(pr, user.sub, user)) return Response.json({ error: "Only the technical manager assigned to this request can act on it." }, { status: 403 });
++    if (!canTechApprovePr(pr, user.sub, user)) return Response.json({ error: `Only the ${firstApproverLabel.toLowerCase()} assigned to check this ${docLabel.toLowerCase()} can act on it.` }, { status: 403 });
+     const comment = String(body.comment || "").trim();
+     if (!comment) return Response.json({ error: "A reason is required to decline." }, { status: 400 });
+     const updated = await prisma.purchaseRequest.update({ where: { id: pr.id }, data: { status: "DECLINED", reviewedByName: user.name, reviewedById: user.sub || null, reviewedAt: now, reviewComment: comment } });
+-    await recordAudit({ actor: user, action: "REJECT", entity: "PURCHASE_REQUEST", entityId: pr.number, summary: `${docLabel} ${pr.number} declined by ${user.name} (Technical Manager) — "${comment}"` });
++    await recordAudit({ actor: user, action: "REJECT", entity: "PURCHASE_REQUEST", entityId: pr.number, summary: `${docLabel} ${pr.number} declined by ${user.name} (${firstApproverLabel}) — "${comment}"` });
+     return Response.json({ ok: true, status: updated.status });
+   }
+ 
+diff --git a/src/app/api/purchase-requests/route.js b/src/app/api/purchase-requests/route.js
+index 0dc59bd..47d41bc 100644
+--- a/src/app/api/purchase-requests/route.js
++++ b/src/app/api/purchase-requests/route.js
+@@ -2,7 +2,7 @@ import { prisma } from "@/lib/db";
+ import { requireUser } from "@/lib/auth";
+ import { nextSerial } from "@/lib/serial";
+ import { recordAudit } from "@/lib/audit";
+-import { rolesOf, PR_CREATE_ROLES, PR_REVIEW_ROLES, isTechnician, canBePrTechManager } from "@/lib/roles";
++import { rolesOf, PR_CREATE_ROLES, PR_REVIEW_ROLES, canBeFirstApprover } from "@/lib/roles";
+ import { getSettings } from "@/lib/settings";
+ 
+ export const dynamic = "force-dynamic";
+@@ -48,20 +48,20 @@ export async function GET(req) {
+   } else if (isReviewer) {
+     // reviewers see all submitted requests, but a DRAFT stays private to its author
+     where.AND.push({ OR: [{ status: { not: "DRAFT" } }, { requestedById: user.sub || "__none__" }] });
+-  } else if (isTechMgr) {
+-    // A Technical Manager sees every technician-raised request (oversight), plus
+-    // the ones assigned to them and their own — but a DRAFT stays private.
+-    const techUsers = await prisma.user.findMany({ where: { roles: { has: "TECHNICIAN" } }, select: { id: true } });
+-    const techIds = techUsers.map((t) => t.id);
+-    where.AND.push({
+-      OR: [
+-        { requestedById: user.sub || "__none__" },
+-        { technicalManagerId: user.sub || "__none__" },
+-        { AND: [{ requestedById: { in: techIds.length ? techIds : ["__none__"] } }, { status: { not: "DRAFT" } }] },
+-      ],
+-    });
+   } else {
+-    where.AND.push({ requestedById: user.sub || "__none__" }); // non-reviewers see only their own (incl. own drafts)
++    // Everyone else: their own (incl. drafts), plus anything assigned to them as
++    // the first approver (a submitted form), plus — for a Technical Manager —
++    // every technician-raised request for oversight. A DRAFT stays private.
++    const or = [
++      { requestedById: user.sub || "__none__" },
++      { AND: [{ technicalManagerId: user.sub || "__none__" }, { status: { not: "DRAFT" } }] },
++    ];
++    if (isTechMgr) {
++      const techUsers = await prisma.user.findMany({ where: { roles: { has: "TECHNICIAN" } }, select: { id: true } });
++      const techIds = techUsers.map((t) => t.id);
++      or.push({ AND: [{ requestedById: { in: techIds.length ? techIds : ["__none__"] } }, { status: { not: "DRAFT" } }] });
++    }
++    where.AND.push({ OR: or });
+   }
+   if (status && status !== "all") where.AND.push({ status });
+   if (q) {
+@@ -108,18 +108,18 @@ export async function POST(req) {
+   // Document type decides the number series and the approval chain.
+   const docType = body.docType === "MRF" ? "MRF" : "PR";
+ 
+-  // A technician must nominate the Technical Manager who checks their request
+-  // first (status PENDING_TM), before the normal chain. Non-technician creators
+-  // keep the existing chain and don't pick a TM.
+-  const creatorIsTechnician = isTechnician(user);
++  // EVERY purchase request / requisition is checked first by a manager the
++  // requester picks from all managerial roles (status PENDING_TM), then its normal
++  // chain continues (PR: Overall PM -> Procurement -> MD; MRF: CFO -> MD).
++  const noun = docType === "MRF" ? "requisition" : "request";
++  const tmId = String(body.technicalManagerId || "").trim();
+   let technicalManagerId = null;
+   let technicalManagerName = null;
+-  if (creatorIsTechnician) {
+-    const tmId = String(body.technicalManagerId || "").trim();
+-    if (!tmId) return Response.json({ error: "Select the technical manager who should check this request." }, { status: 400 });
++  if (!tmId) return Response.json({ error: `Select the manager who should approve this ${noun} first.` }, { status: 400 });
++  {
+     const tm = await prisma.user.findUnique({ where: { id: tmId }, select: { id: true, name: true, active: true, roles: true } });
+-    if (!tm || !tm.active || !canBePrTechManager(tm)) {
+-      return Response.json({ error: "Pick an active technical manager to check this request." }, { status: 400 });
++    if (!tm || !tm.active || !canBeFirstApprover(tm)) {
++      return Response.json({ error: `Pick an active manager to approve this ${noun} first.` }, { status: 400 });
+     }
+     technicalManagerId = tm.id;
+     technicalManagerName = tm.name;
+@@ -133,9 +133,8 @@ export async function POST(req) {
+     return isNaN(d) ? null : d;
+   };
+ 
+-  // Submitted first stage: a technician's request goes to its selected Technical
+-  // Manager (PENDING_TM); otherwise PR -> Overall PM (PENDING_HOD), MRF -> CFO.
+-  const firstStage = creatorIsTechnician ? "PENDING_TM" : (docType === "MRF" ? "PENDING_CFO" : "PENDING_HOD");
++  // Submitted requests always start at their chosen first approver.
++  const firstStage = "PENDING_TM";
+ 
+   const created = await prisma.purchaseRequest.create({
+     data: {
+diff --git a/src/app/api/purchase-requests/technical-managers/route.js b/src/app/api/purchase-requests/technical-managers/route.js
+index 21043c2..ed9ff99 100644
+--- a/src/app/api/purchase-requests/technical-managers/route.js
++++ b/src/app/api/purchase-requests/technical-managers/route.js
+@@ -1,13 +1,13 @@
+ import { prisma } from "@/lib/db";
+ import { requireUser } from "@/lib/auth";
+-import { rolesOf, PR_CREATE_ROLES, PR_TECH_MANAGER_ROLES } from "@/lib/roles";
++import { rolesOf, PR_CREATE_ROLES, LINE_MANAGER_ROLES } from "@/lib/roles";
+ 
+ export const dynamic = "force-dynamic";
+ 
+ const canCreate = (user) => rolesOf(user).some((r) => PR_CREATE_ROLES.includes(r));
+ 
+-// GET /api/purchase-requests/technical-managers — the active Technical Managers a
+-// technician may pick to check their request first. Any PR/MRF creator may read it.
++// GET /api/purchase-requests/technical-managers — the active managers a requester
++// may pick to approve their PR/MRF first (all managerial roles). Any creator may read it.
+ export async function GET() {
+   let user;
+   try {
+@@ -18,7 +18,7 @@ export async function GET() {
+   if (!canCreate(user)) return Response.json({ error: "Not allowed." }, { status: 403 });
+ 
+   const managers = await prisma.user.findMany({
+-    where: { active: true, roles: { hasSome: PR_TECH_MANAGER_ROLES } },
++    where: { active: true, roles: { hasSome: LINE_MANAGER_ROLES } },
+     orderBy: { name: "asc" },
+     select: { id: true, name: true },
+   });
+diff --git a/src/components/MrfForms.jsx b/src/components/MrfForms.jsx
+index 9cb0d72..8f51f71 100644
+--- a/src/components/MrfForms.jsx
++++ b/src/components/MrfForms.jsx
+@@ -9,7 +9,7 @@ import PdfPreview from "./PdfPreview";
+ // requests, shown here as forms.
+ const STATUS_CHIP = {
+   DRAFT: { label: "Draft", bg: "#eceae6", color: "#5b5750" },
+-  PENDING_TM: { label: "Awaiting Tech Manager", bg: "#fff3d6", color: "#8a6d00" },
++  PENDING_TM: { label: "Awaiting manager", bg: "#fff3d6", color: "#8a6d00" },
+   PENDING: { label: "Awaiting CFO", bg: "#fdebd3", color: "#9a5a12" },
+   PENDING_HOD: { label: "Awaiting CFO", bg: "#fdebd3", color: "#9a5a12" },
+   PENDING_CFO: { label: "Awaiting CFO", bg: "#fdebd3", color: "#9a5a12" },
+@@ -100,7 +100,7 @@ export default function MrfForms({ profile }) {
+         <select className="input" value={status} onChange={(e) => setStatus(e.target.value)} style={{ width: 160 }}>
+           <option value="all">All statuses</option>
+           <option value="DRAFT">Drafts</option>
+-          <option value="PENDING_TM">Awaiting Tech Manager</option>
++          <option value="PENDING_TM">Awaiting manager</option>
+           <option value="PENDING_CFO">Awaiting CFO</option>
+           <option value="PENDING_MD">Awaiting MD</option>
+           <option value="APPROVED">Approved</option>
+@@ -140,7 +140,7 @@ export default function MrfForms({ profile }) {
+                           <div className="muted" style={{ fontSize: 11.5 }}>
+                             {[pr.projectNumber ? `No. ${pr.projectNumber}` : null, pr.storeName ? `Store: ${pr.storeName}` : null, `by ${pr.requestedByName}`].filter(Boolean).join(" · ")}
+                           </div>
+-                          {pr.technicalManagerName ? <div className="muted" style={{ fontSize: 11.5 }}>TM check: {pr.technicalManagerName}</div> : null}
++                          {pr.technicalManagerName ? <div className="muted" style={{ fontSize: 11.5 }}>Approver: {pr.technicalManagerName}</div> : null}
+                           {(pr.paymentMode || pr.payeeName || pr.paymentTerms || pr.paymentAccount) && (
+                             <div style={{ fontSize: 11.5, color: "#2d6a40", marginTop: 1 }}>
+                               💳 {[pr.paymentMode, pr.paymentTerms, pr.payeeName, pr.paymentAccount].filter(Boolean).join(" · ")}
+@@ -164,7 +164,7 @@ export default function MrfForms({ profile }) {
+                             )}
+                             {canTechCheck(pr) && (
+                               <>
+-                                <button className="btn" onClick={() => review(pr, "approve")} style={{ fontSize: 12, padding: "6px 12px", whiteSpace: "nowrap", color: PASS }}>✓ Approve (Tech Manager)</button>
++                                <button className="btn" onClick={() => review(pr, "approve")} style={{ fontSize: 12, padding: "6px 12px", whiteSpace: "nowrap", color: PASS }}>✓ Approve (Manager)</button>
+                                 <button className="btn" onClick={() => review(pr, "decline")} style={{ fontSize: 12, padding: "6px 12px", whiteSpace: "nowrap", color: FAIL }}>✕ Decline</button>
+                               </>
+                             )}
+@@ -201,7 +201,7 @@ export default function MrfForms({ profile }) {
+         </div>
+       )}
+ 
+-      {creating && <MrfCreateForm profile={profile} preparedBy={profile?.name} onClose={() => setCreating(false)} onSaved={() => { setCreating(false); load(); }} />}
++      {creating && <MrfCreateForm preparedBy={profile?.name} onClose={() => setCreating(false)} onSaved={() => { setCreating(false); load(); }} />}
+       {preview && <PdfPreview url={`/api/purchase-requests/${preview.id}/mrf`} downloadUrl={`/api/purchase-requests/${preview.id}/mrf?download=1`} title={`${preview.number} · Material Requisition Form`} onClose={() => setPreview(null)} />}
+     </div>
+   );
+@@ -258,9 +258,7 @@ function FormHeaderEditor({ pr, onClose, onSaved }) {
+ }
+ 
+ // The QSL-A2 Material Requisition Form, filled in to raise a requisition.
+-function MrfCreateForm({ profile, preparedBy, onClose, onSaved }) {
+-  const myRoles = (profile?.roles && profile.roles.length ? profile.roles : [profile?.role]).filter(Boolean);
+-  const isTech = myRoles.includes("TECHNICIAN");
++function MrfCreateForm({ preparedBy, onClose, onSaved }) {
+   const [projectName, setProjectName] = useState("");
+   const [projectNumber, setProjectNumber] = useState("");
+   const [storeName, setStoreName] = useState("");
+@@ -272,20 +270,19 @@ function MrfCreateForm({ profile, preparedBy, onClose, onSaved }) {
+   const [title, setTitle] = useState("");
+   const [requiredBy, setRequiredBy] = useState("");
+   const [items, setItems] = useState([emptyItem()]);
+-  // Technicians nominate the Technical Manager who checks the requisition first.
++  // The requester nominates the manager who approves the requisition first.
+   const [technicalManagerId, setTechnicalManagerId] = useState("");
+   const [tms, setTms] = useState([]);
+   const [busy, setBusy] = useState(false);
+   const [err, setErr] = useState("");
+ 
+   useEffect(() => {
+-    if (!isTech) return;
+     let alive = true;
+     fetch("/api/purchase-requests/technical-managers").then((r) => r.json()).then((d) => {
+       if (alive && Array.isArray(d.managers)) setTms(d.managers);
+     }).catch(() => {});
+     return () => { alive = false; };
+-  }, [isTech]);
++  }, []);
+ 
+   const setItem = (i, k, v) => setItems((arr) => arr.map((it, j) => (j === i ? { ...it, [k]: v } : it)));
+   const addItem = () => setItems((a) => [...a, emptyItem()]);
+@@ -295,7 +292,7 @@ function MrfCreateForm({ profile, preparedBy, onClose, onSaved }) {
+   const save = async (draft = false) => {
+     const clean = items.filter((it) => it.description.trim());
+     if (!draft && clean.length === 0) return setErr("Add at least one item to requisition.");
+-    if (isTech && !technicalManagerId) return setErr("Select the technical manager who should check this requisition.");
++    if (!technicalManagerId) return setErr("Select the manager who should approve this requisition first.");
+     setBusy(true); setErr("");
+     try {
+       const res = await fetch("/api/purchase-requests", {
+@@ -323,16 +320,14 @@ function MrfCreateForm({ profile, preparedBy, onClose, onSaved }) {
+           <div><label style={lab}>Store name</label><input className="input" value={storeName} onChange={(e) => setStoreName(e.target.value)} placeholder="Store / stationed from" /></div>
+           <div><label style={lab}>Checked by (optional)</label><input className="input" value={checkedByName} onChange={(e) => setCheckedByName(e.target.value)} placeholder="Name" /></div>
+           <div className="col-full"><label style={lab}>Summary (optional)</label><input className="input" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Short summary of what is needed" /></div>
+-          {isTech ? (
+-            <div className="col-full">
+-              <label style={lab}>Technical manager to check <span style={{ color: "#C62828" }}>*</span></label>
+-              <select className="input" value={technicalManagerId} onChange={(e) => setTechnicalManagerId(e.target.value)} required>
+-                <option value="">Select the technical manager who should check this…</option>
+-                {tms.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
+-              </select>
+-              <div className="muted" style={{ fontSize: 11.5, marginTop: 3 }}>They check it first, then it goes to the CFO → MD.</div>
+-            </div>
+-          ) : null}
++          <div className="col-full">
++            <label style={lab}>Manager to approve first <span style={{ color: "#C62828" }}>*</span></label>
++            <select className="input" value={technicalManagerId} onChange={(e) => setTechnicalManagerId(e.target.value)} required>
++              <option value="">Select the manager who should approve this first…</option>
++              {tms.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
++            </select>
++            <div className="muted" style={{ fontSize: 11.5, marginTop: 3 }}>They approve it first, then it goes to the CFO → MD.</div>
++          </div>
+           <div><label style={lab}>Needed by</label><input className="input" type="date" value={requiredBy} onChange={(e) => setRequiredBy(e.target.value)} /></div>
+           <div className="col-full" style={{ fontWeight: 800, fontSize: 12.5, color: INK, marginTop: 4 }}>Payment details</div>
+           <div><label style={lab}>Payment mode</label>
+diff --git a/src/components/PurchaseRequests.jsx b/src/components/PurchaseRequests.jsx
+index 31d674b..1f03716 100644
+--- a/src/components/PurchaseRequests.jsx
++++ b/src/components/PurchaseRequests.jsx
+@@ -5,7 +5,7 @@ import PdfPreview from "./PdfPreview";
+ 
+ const STATUS_CHIP = {
+   DRAFT: { label: "Draft", bg: "#eceae6", color: "#5b5750" },
+-  PENDING_TM: { label: "Awaiting Tech Manager", bg: "#fff3d6", color: "#8a6d00" },
++  PENDING_TM: { label: "Awaiting manager", bg: "#fff3d6", color: "#8a6d00" },
+   PENDING: { label: "Awaiting Overall PM", bg: "#fff3d6", color: "#8a6d00" },
+   PENDING_HOD: { label: "Awaiting Overall PM", bg: "#fff3d6", color: "#8a6d00" },
+   PENDING_CFO: { label: "Awaiting Procurement", bg: "#fdebd3", color: "#9a5a12" },
+@@ -99,7 +99,7 @@ export default function PurchaseRequests({ profile }) {
+         <select className="input" value={status} onChange={(e) => setStatus(e.target.value)} style={{ width: 160 }}>
+           <option value="all">All statuses</option>
+           <option value="DRAFT">Drafts</option>
+-          <option value="PENDING_TM">Awaiting Tech Manager</option>
++          <option value="PENDING_TM">Awaiting manager</option>
+           <option value="PENDING_HOD">Awaiting Overall PM</option>
+           <option value="PENDING_CFO">Awaiting Procurement</option>
+           <option value="PENDING_MD">Awaiting MD</option>
+@@ -137,7 +137,7 @@ export default function PurchaseRequests({ profile }) {
+                       <td style={{ padding: "8px 10px" }}>
+                         <div style={{ fontWeight: 700, color: INK }}>{pr.title || `${n} item${n === 1 ? "" : "s"}`}</div>
+                         <div className="muted" style={{ fontSize: 11.5 }}>by {pr.requestedByName}{pr.suggestedSupplier ? ` · ${pr.suggestedSupplier}` : ""}{pr.lpoNumber ? ` · ${pr.lpoNumber}` : ""}</div>
+-                        {pr.technicalManagerName ? <div className="muted" style={{ fontSize: 11.5 }}>TM check: {pr.technicalManagerName}</div> : null}
++                        {pr.technicalManagerName ? <div className="muted" style={{ fontSize: 11.5 }}>Approver: {pr.technicalManagerName}</div> : null}
+                       </td>
+                       <td style={{ padding: "8px 10px", textAlign: "right", fontFamily: "var(--mono)", fontWeight: 700 }}>{pr.estTotal ? `${pr.currency} ${money(pr.estTotal)}` : "—"}</td>
+                       <td style={{ padding: "8px 10px" }}>
+@@ -152,7 +152,7 @@ export default function PurchaseRequests({ profile }) {
+                         ) : null}
+                         {canTechCheck(pr) ? (
+                           <>
+-                            <button className="btn" onClick={() => doAction(pr, "approve")} style={{ fontSize: 12, color: PASS }}>Approve (Tech Manager)</button>{" "}
++                            <button className="btn" onClick={() => doAction(pr, "approve")} style={{ fontSize: 12, color: PASS }}>Approve (Manager)</button>{" "}
+                             <button className="btn" onClick={() => decline(pr)} style={{ fontSize: 12, color: FAIL }}>Decline</button>
+                           </>
+                         ) : null}
+@@ -178,15 +178,13 @@ export default function PurchaseRequests({ profile }) {
+         </div>
+       )}
+ 
+-      {creating && <RequestForm profile={profile} onClose={() => setCreating(false)} onSaved={() => { setCreating(false); load(); }} />}
++      {creating && <RequestForm onClose={() => setCreating(false)} onSaved={() => { setCreating(false); load(); }} />}
+       {preview && <PdfPreview url={`/api/purchase-requests/${preview.id}/mrf`} downloadUrl={`/api/purchase-requests/${preview.id}/mrf?download=1`} title={`${preview.number} · Material Requisition Form`} onClose={() => setPreview(null)} />}
+     </div>
+   );
+ }
+ 
+-function RequestForm({ profile, onClose, onSaved }) {
+-  const myRoles = (profile?.roles && profile.roles.length ? profile.roles : [profile?.role]).filter(Boolean);
+-  const isTech = myRoles.includes("TECHNICIAN");
++function RequestForm({ onClose, onSaved }) {
+   const [title, setTitle] = useState("");
+   const [projectName, setProjectName] = useState("");
+   const [projectNumber, setProjectNumber] = useState("");
+@@ -195,20 +193,19 @@ function RequestForm({ profile, onClose, onSaved }) {
+   const [suggestedSupplier, setSuggestedSupplier] = useState("");
+   const [requiredBy, setRequiredBy] = useState("");
+   const [items, setItems] = useState([emptyItem()]);
+-  // Technicians nominate the Technical Manager who checks the request first.
++  // The requester nominates the manager who approves the request first.
+   const [technicalManagerId, setTechnicalManagerId] = useState("");
+   const [tms, setTms] = useState([]);
+   const [busy, setBusy] = useState(false);
+   const [err, setErr] = useState("");
+ 
+   useEffect(() => {
+-    if (!isTech) return;
+     let alive = true;
+     fetch("/api/purchase-requests/technical-managers").then((r) => r.json()).then((d) => {
+       if (alive && Array.isArray(d.managers)) setTms(d.managers);
+     }).catch(() => {});
+     return () => { alive = false; };
+-  }, [isTech]);
++  }, []);
+ 
+   const setItem = (i, k, v) => setItems((arr) => arr.map((it, j) => (j === i ? { ...it, [k]: v } : it)));
+   const addItem = () => setItems((a) => [...a, emptyItem()]);
+@@ -218,7 +215,7 @@ function RequestForm({ profile, onClose, onSaved }) {
+   const save = async (draft = false) => {
+     const clean = items.filter((it) => it.description.trim());
+     if (!draft && clean.length === 0) return setErr("Add at least one item you need.");
+-    if (isTech && !technicalManagerId) return setErr("Select the technical manager who should check this request.");
++    if (!technicalManagerId) return setErr("Select the manager who should approve this request first.");
+     setBusy(true); setErr("");
+     try {
+       const res = await fetch("/api/purchase-requests", {
+@@ -245,16 +242,14 @@ function RequestForm({ profile, onClose, onSaved }) {
+           <div><label style={lab}>Project name</label><input className="input" value={projectName} onChange={(e) => setProjectName(e.target.value)} placeholder="e.g. N8 NTSA Nakuru & Kisumu" /></div>
+           <div><label style={lab}>Project number</label><input className="input" value={projectNumber} onChange={(e) => setProjectNumber(e.target.value)} placeholder="If any" /></div>
+           <div className="col-full"><label style={lab}>Store name (optional)</label><input className="input" value={storeName} onChange={(e) => setStoreName(e.target.value)} placeholder="Store / stationed from" /></div>
+-          {isTech ? (
+-            <div className="col-full">
+-              <label style={lab}>Technical manager to check <span style={{ color: "#C62828" }}>*</span></label>
+-              <select className="input" value={technicalManagerId} onChange={(e) => setTechnicalManagerId(e.target.value)} required>
+-                <option value="">Select the technical manager who should check this…</option>
+-                {tms.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
+-              </select>
+-              <div className="muted" style={{ fontSize: 11.5, marginTop: 3 }}>They check it first, then it goes to the Overall PM → Procurement → MD.</div>
+-            </div>
+-          ) : null}
++          <div className="col-full">
++            <label style={lab}>Manager to approve first <span style={{ color: "#C62828" }}>*</span></label>
++            <select className="input" value={technicalManagerId} onChange={(e) => setTechnicalManagerId(e.target.value)} required>
++              <option value="">Select the manager who should approve this first…</option>
++              {tms.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
++            </select>
++            <div className="muted" style={{ fontSize: 11.5, marginTop: 3 }}>They approve it first, then it goes to the Overall PM → Procurement → MD.</div>
++          </div>
+           <div className="col-full"><label style={lab}>What do you need?</label><input className="input" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Short summary, e.g. Replacement load cells for Katani" /></div>
+           <div><label style={lab}>Suggested supplier (optional)</label><input className="input" value={suggestedSupplier} onChange={(e) => setSuggestedSupplier(e.target.value)} placeholder="If you know one" /></div>
+           <div><label style={lab}>Needed by</label><input className="input" type="date" value={requiredBy} onChange={(e) => setRequiredBy(e.target.value)} /></div>
+diff --git a/src/lib/roles.js b/src/lib/roles.js
+index 14cd954..0e3c1c4 100644
+--- a/src/lib/roles.js
++++ b/src/lib/roles.js
+@@ -7,6 +7,11 @@
+ 
+ export const MANAGER_ROLES = ["MANAGER", "PROJECT_MANAGER", "TECHNICAL_MANAGER"];
+ 
++// Every managerial role — the pool a form creator picks a FIRST APPROVER from
++// (petty cash and material requisitions: a chosen manager checks the form before
++// it goes to the CFO then the MD).
++export const LINE_MANAGER_ROLES = ["MANAGER", "PROJECT_MANAGER", "OVERALL_PROJECT_MANAGER", "TECHNICAL_MANAGER", "PROCUREMENT_MANAGER"];
++
+ // Roles allowed to open the Users tab and manage staff.
+ export const USER_ADMIN_ROLES = ["ADMIN", ...MANAGER_ROLES];
+ 
+@@ -195,6 +200,10 @@ export const canCreateLpos = (input) => intersects(input, LPO_CREATE_ROLES);
+ // on the ONE chosen person (see canTechApprovePr), not the role.
+ export const PR_TECH_MANAGER_ROLES = ["TECHNICAL_MANAGER"];
+ export const canBePrTechManager = (input) => intersects(input, PR_TECH_MANAGER_ROLES);
++// Purchase requests AND material requisitions: EVERY form (whoever raises it) is
++// checked first by a manager the requester picks from all managerial roles, then
++// its normal chain continues (PR: Overall PM -> Procurement -> MD; MRF: CFO -> MD).
++export const canBeFirstApprover = (input) => intersects(input, LINE_MANAGER_ROLES);
+ // May this user act on THIS request's Technical-Manager stage? Only the exact TM
+ // the technician selected, or an admin as a backstop.
+ export const canTechApprovePr = (request, userId, input) =>
+@@ -267,7 +276,7 @@ export const PETTY_CREATE_ROLES = ["TECHNICIAN", "ENGINEER", "SUPERVISOR", "SALE
+ // The line-manager roles a creator may pick as the person who performs the first
+ // "Checked" sign-off. This is the pool the selector is populated from; the actual
+ // check is gated on the ONE chosen person (see canCheckPettyCash), not the role.
+-export const PETTY_LINE_MANAGER_ROLES = ["MANAGER", "PROJECT_MANAGER", "OVERALL_PROJECT_MANAGER", "TECHNICAL_MANAGER", "PROCUREMENT_MANAGER"];
++export const PETTY_LINE_MANAGER_ROLES = LINE_MANAGER_ROLES;
+ export const PETTY_CHECK_ROLES = PETTY_LINE_MANAGER_ROLES;
+ export const PETTY_CFO_ROLES = ["CFO", "ADMIN"];
+ export const PETTY_MD_ROLES = ["MANAGING_DIRECTOR", "ADMIN"];
+-- 
+2.43.0
+

@@ -1,0 +1,13 @@
+ M app/db/migrations/meta/_journal.json
+ M app/db/repositories/customRoles.ts
+ M app/db/schema/index.ts
+ M lib/standard-roles.js
+?? app/db/actions/fleet-documents-actions.ts
+?? app/db/migrations/20261216T185546_fleet_document_periods_and_inspection_bookings.sql
+?? app/db/migrations/20261216T190941_fleet_manager_standard_role.sql
+?? app/db/repositories/fleet-documents.ts
+?? app/db/schema/fleet-documents.ts
+?? lib/fleet-compliance.js
+?? tests/fleet-compliance.test.mjs
+?? tests/pg-fleet-documents.test.mjs
+?? tests/pg-leadership-roles.test.mjs

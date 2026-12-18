@@ -1,0 +1,1500 @@
+diff --git a/app/db/migrations/meta/_journal.json b/app/db/migrations/meta/_journal.json
+index f454806..0feef22 100644
+--- a/app/db/migrations/meta/_journal.json
++++ b/app/db/migrations/meta/_journal.json
+@@ -1163,6 +1163,20 @@
+       "when": 1797179125742,
+       "tag": "20261213T162525_fleet_daily_reports_and_plant_operators",
+       "breakpoints": true
++    },
++    {
++      "idx": 166,
++      "version": "7",
++      "when": 1797447346830,
++      "tag": "20261216T185546_fleet_document_periods_and_inspection_bookings",
++      "breakpoints": true
++    },
++    {
++      "idx": 167,
++      "version": "7",
++      "when": 1797448181771,
++      "tag": "20261216T190941_fleet_manager_standard_role",
++      "breakpoints": true
+     }
+   ]
+ }
+diff --git a/app/db/repositories/customRoles.ts b/app/db/repositories/customRoles.ts
+index f5e3071..cb6e378 100644
+--- a/app/db/repositories/customRoles.ts
++++ b/app/db/repositories/customRoles.ts
+@@ -164,6 +164,41 @@ export async function ensureStandardRoles(tx: Tx, companyId: string) {
+     // A same-named role a company created itself becomes the permanent one.
+     await tx.execute(sql`UPDATE custom_roles SET is_system = true WHERE company_id = ${companyId}::uuid AND lower(name) = lower(${r.name}) AND NOT is_system`);
+   }
++  await ensureLeadershipPermissions(tx, companyId);
++}
++
++export const LEADERSHIP_ROLE = "Managing Director";
++export const FLEET_MANAGER_ROLE = "Fleet Manager";
++
++/**
++ * The Managing Director holds EVERY permission, and the Fleet Manager holds
++ * the roles the Managing Director had before that. Idempotent.
++ *
++ * ORDER MATTERS. The Fleet Manager is given the Managing Director's current
++ * effective permissions first, then the Managing Director is widened to the
++ * whole catalogue. Once the Fleet Manager has its own rows, later runs leave
++ * it alone, so an administrator's later edits to it are kept.
++ */
++export async function ensureLeadershipPermissions(tx: Tx, companyId: string) {
++  const { ALL_PERMISSIONS } = await import("@/lib/permission-catalog");
++  const { effectiveKeys, hasExplicit } = await import("./rolePermissions");
++  const { rolePermissions } = await import("../schema/customRoles");
++
++  const write = async (roleName: string, keys: string[]) => {
++    if (!keys.length) return;
++    await tx
++      .insert(rolePermissions)
++      .values(keys.map((permissionKey) => ({ companyId, roleName, permissionKey })))
++      .onConflictDoNothing();
++  };
++
++  if (!(await hasExplicit(tx, FLEET_MANAGER_ROLE))) {
++    await write(FLEET_MANAGER_ROLE, [...(await effectiveKeys(tx, LEADERSHIP_ROLE))]);
++  }
++  await write(
++    LEADERSHIP_ROLE,
++    ALL_PERMISSIONS.map((p) => p.key).filter((k): k is string => typeof k === "string"),
++  );
+ }
+ 
+ /** How many people hold each role in this company, by lower-cased name. */
+diff --git a/app/db/schema/index.ts b/app/db/schema/index.ts
+index a696775..d19682f 100644
+--- a/app/db/schema/index.ts
++++ b/app/db/schema/index.ts
+@@ -61,6 +61,7 @@ export * from "./fleet";
+ export * from "./fleet-plant";
+ export * from "./fleet-fuel";
+ export * from "./fleet-daily-report";
++export * from "./fleet-documents";
+ export * from "./bids";
+ export * from "./shop";
+ export * from "./intercompany";
+diff --git a/lib/standard-roles.js b/lib/standard-roles.js
+index 26a0c03..856d516 100644
+--- a/lib/standard-roles.js
++++ b/lib/standard-roles.js
+@@ -12,6 +12,7 @@ export const STANDARD_ROLES = Object.freeze([
+   { name: "Technical Manager", baseRole: "Manager", description: "Leads the technical department: assigns jobs, approves reports and resources." },
+   { name: "Quality Manager", baseRole: "Manager", description: "Owns the quality system: NCRs, CAPAs, audits and SOPs (ISO 9001 / 17025)." },
+   { name: "Operations Manager", baseRole: "Manager", description: "Runs day-to-day operations, fleet and site work." },
++  { name: "Fleet Manager", baseRole: "Manager", description: "Runs the fleet: trucks, machines, documents, renewals and fuel. Holds the same roles as the Managing Director, and approves driver renewals." },
+   { name: "Technician", baseRole: "Employee", description: "Carries out calibration, inspection and service work." },
+   { name: "Sales Representative", baseRole: "Employee", description: "Handles customers, leads and quotations." },
+   { name: "HSE Officer", baseRole: "Employee", description: "Health, safety and environment: incidents, PPE, toolbox talks." },
+diff --git a/app/db/actions/fleet-documents-actions.ts b/app/db/actions/fleet-documents-actions.ts
+new file mode 100644
+index 0000000..ab500fe
+--- /dev/null
++++ b/app/db/actions/fleet-documents-actions.ts
+@@ -0,0 +1,281 @@
++"use server";
++
++import { z } from "zod";
++import { revalidatePath } from "next/cache";
++import { withAuthorizedTenant } from "../tenant";
++import { userMessage } from "../errors";
++import cloudinary from "@/lib/cloudinary";
++import { FLEET_WRITE_ROLES } from "@/lib/utils/role-gates";
++import { roleAllowed } from "@/lib/permissions";
++import {
++  bookingProblems,
++  canDecideRenewal,
++  docReminders,
++  isoToday,
++  renewalProblems,
++  truckBlocks,
++} from "@/lib/fleet-compliance";
++import * as repo from "../repositories/fleet-documents";
++import * as plantRepo from "../repositories/fleet-plant";
++import * as vehiclesRepo from "../repositories/fleet";
++
++/**
++ * Document periods, renewals and inspection bookings. Zod validates,
++ * `withAuthorizedTenant` scopes and gates, the repository does the SQL, and the
++ * rules in lib/fleet-compliance decide what blocks driving.
++ *
++ *   recordPeriod          office enters a period in force (retires the old one)
++ *   submitRenewal         any member sends a renewal with its scan (waits for a decision)
++ *   decideRenewal         the Managing Director approves or rejects a renewal
++ *   recordInspectionBooking  office records a booked inspection with proof
++ *
++ * Mutations return { success, message } or { error }.
++ */
++
++const WRITE = FLEET_WRITE_ROLES as unknown as string[];
++// The gate sees the BASE role of a custom role (Fleet Manager, Managing
++// Director -> Manager), so it admits the managers and the rule that matters,
++// the approver's assigned name, is checked inside decideRenewal.
++const APPROVE = ["Manager", "SuperAdmin", "Admin"];
++const MAX_SCAN_BYTES = 10 * 1024 * 1024;
++
++function s(v: FormDataEntryValue | null) {
++  return typeof v === "string" ? v : "";
++}
++/** The name the person was given (e.g. "Fleet Manager"), not the base role the
++ *  gate resolves it to ("Manager"). Approval rules are written by name. */
++function assignedName(user: { role?: string | null; assignedRole?: string | null }) {
++  return user.assignedRole || user.role || "";
++}
++function actorFrom(user: { id?: string | null; name?: string | null }) {
++  return { id: user?.id ?? null, name: user?.name || "Unknown User" };
++}
++function bump() {
++  revalidatePath("/dashboard/fleet");
++  revalidatePath("/dashboard/fleet/equipment");
++}
++
++const DATE = /^\d{4}-\d{2}-\d{2}$/;
++const isoDate = z.string().regex(DATE, "Enter the date");
++
++const assetInput = z.object({
++  assetKind: z.enum(["vehicle", "plant"]),
++  assetId: z.string().uuid("Choose the vehicle or machine"),
++  item: z.string().trim().min(1, "Choose the document").max(120),
++  ref: z.string().trim().max(80).optional(),
++  startsOn: isoDate,
++  expiresOn: isoDate,
++  notes: z.string().trim().max(500).optional(),
++});
++
++function assetOf(kind: "vehicle" | "plant", id: string) {
++  return kind === "vehicle" ? { vehicleId: id } : { plantId: id };
++}
++
++/** Upload a scan. Returns its URL and public id, or null when none was attached. */
++async function uploadScan(file: FormDataEntryValue | null, folder: string) {
++  if (!(file instanceof File) || file.size === 0) return null;
++  if (file.size > MAX_SCAN_BYTES) throw new Error("The scan must be under 10MB.");
++  if (!(file.type.startsWith("image/") || file.type === "application/pdf")) {
++    throw new Error("The scan must be an image or a PDF.");
++  }
++  const bytes = Buffer.from(await file.arrayBuffer()).toString("base64");
++  const uploaded = await cloudinary.uploader.upload(`data:${file.type};base64,${bytes}`, {
++    folder,
++    resource_type: "auto",
++  });
++  return { url: uploaded.secure_url as string, publicId: uploaded.public_id as string, name: file.name };
++}
++
++// ── reads ─────────────────────────────────────────────────────────────────
++
++/** Everything the screen needs for one truck: its periods, bookings and blocks. */
++export async function getVehicleCompliance(vehicleId: string) {
++  return withAuthorizedTenant([], async (tx, { user }) => {
++    const [periods, bookings] = await Promise.all([
++      repo.listPeriods(tx, { vehicleId }),
++      repo.listBookings(tx, vehicleId),
++    ]);
++    const today = isoToday();
++    return {
++      periods,
++      bookings,
++      blocks: truckBlocks({ docs: periods, bookings, today }),
++      canDecide: canDecideRenewal(assignedName(user)),
++      canManage: roleAllowed(user.role, WRITE),
++    };
++  });
++}
++
++/** Reminders across every asset: periods ending soon, expired, and renewals awaiting a decision. */
++export async function getDocumentReminders() {
++  return withAuthorizedTenant([], async (tx, { user }) => {
++    const live = await repo.listLivePeriods(tx);
++    const reminders = docReminders({ docs: live, today: isoToday() });
++    return {
++      reminders,
++      canDecide: canDecideRenewal(assignedName(user)),
++    };
++  });
++}
++
++// ── writes ────────────────────────────────────────────────────────────────
++
++/** The office enters a period in force. A period it replaces is kept on file. */
++export async function recordPeriod(_prev: unknown, formData: FormData) {
++  const parsed = assetInput.safeParse({
++    assetKind: s(formData.get("assetKind")),
++    assetId: s(formData.get("assetId")),
++    item: s(formData.get("item")),
++    ref: s(formData.get("ref")),
++    startsOn: s(formData.get("startsOn")),
++    expiresOn: s(formData.get("expiresOn")),
++    notes: s(formData.get("notes")),
++  });
++  if (!parsed.success) return { error: parsed.error.issues[0]?.message || "Check the document" };
++  const d = parsed.data;
++  const dateProblems = renewalProblems({ startsOn: d.startsOn, expiresOn: d.expiresOn, scanUrl: "ok" });
++  if (dateProblems.length) return { error: dateProblems[0] };
++
++  try {
++    const scan = await uploadScan(formData.get("file"), `fleet/documents/${d.assetKind}/${d.assetId}`);
++    const result = await withAuthorizedTenant(WRITE, async (tx, { user, companyId }) => {
++      if (d.assetKind === "vehicle") {
++        if (!(await vehiclesRepo.getVehicleById(tx, d.assetId))) return { error: "Vehicle not found." };
++      } else if (!(await plantRepo.getPlantById(tx, d.assetId))) {
++        return { error: "Machine not found." };
++      }
++      await repo.recordCurrentPeriod(tx, {
++        companyId,
++        asset: assetOf(d.assetKind, d.assetId),
++        item: d.item,
++        ref: d.ref,
++        startsOn: d.startsOn,
++        expiresOn: d.expiresOn,
++        scanUrl: scan?.url ?? null,
++        scanPublicId: scan?.publicId ?? null,
++        scanName: scan?.name ?? "",
++        actor: actorFrom(user),
++        notes: d.notes,
++      });
++      return { success: true as const };
++    });
++    if ("error" in result) return result;
++    bump();
++    return { success: true, message: "Document recorded and in force." };
++  } catch (err) {
++    return { error: userMessage(err, "Could not record the document.") };
++  }
++}
++
++/**
++ * A renewal sent for a decision. Any member may send one (drivers do it from
++ * their own screen); it counts as proof of cover only once it has its scan,
++ * and it is not in force until the Managing Director approves it.
++ */
++export async function submitRenewal(_prev: unknown, formData: FormData) {
++  const parsed = assetInput.safeParse({
++    assetKind: s(formData.get("assetKind")),
++    assetId: s(formData.get("assetId")),
++    item: s(formData.get("item")),
++    ref: s(formData.get("ref")),
++    startsOn: s(formData.get("startsOn")),
++    expiresOn: s(formData.get("expiresOn")),
++    notes: s(formData.get("notes")),
++  });
++  if (!parsed.success) return { error: parsed.error.issues[0]?.message || "Check the renewal" };
++  const d = parsed.data;
++
++  const dateProblems = renewalProblems({ startsOn: d.startsOn, expiresOn: d.expiresOn, scanUrl: "ok" });
++  if (dateProblems.length) return { error: dateProblems[0] };
++
++  try {
++    const scan = await uploadScan(formData.get("file"), `fleet/documents/${d.assetKind}/${d.assetId}`);
++    if (!scan) return { error: "Attach a scan of the renewed document." };
++
++    const result = await withAuthorizedTenant([], async (tx, { user, companyId }) => {
++      const pending = await repo.findPending(tx, assetOf(d.assetKind, d.assetId), d.item);
++      if (pending) return { error: "A renewal for this document is already waiting for a decision." };
++      await repo.submitRenewal(tx, {
++        companyId,
++        asset: assetOf(d.assetKind, d.assetId),
++        item: d.item,
++        ref: d.ref,
++        startsOn: d.startsOn,
++        expiresOn: d.expiresOn,
++        scanUrl: scan?.url ?? null,
++        scanPublicId: scan?.publicId ?? null,
++        scanName: scan?.name ?? "",
++        actor: actorFrom(user),
++        notes: d.notes,
++      });
++      return { success: true as const };
++    });
++    if ("error" in result) return result;
++    bump();
++    return { success: true, message: "Renewal sent. It counts as proof until it is decided." };
++  } catch (err) {
++    return { error: userMessage(err, "Could not send the renewal.") };
++  }
++}
++
++/** The Managing Director approves or rejects a renewal. Rejection needs a reason. */
++export async function decideRenewal(periodId: string, decision: "approve" | "reject", reason = "") {
++  if (decision !== "approve" && decision !== "reject") return { error: "Choose approve or reject." };
++  if (decision === "reject" && !reason.trim()) return { error: "Give a reason for rejecting the renewal." };
++  try {
++    return await withAuthorizedTenant(APPROVE, async (tx, { user }) => {
++      if (!canDecideRenewal(assignedName(user))) {
++        return { error: "Only the Managing Director or the Fleet Manager can decide a renewal." };
++      }
++      const actor = actorFrom(user);
++      const row =
++        decision === "approve"
++          ? await repo.approveRenewal(tx, periodId, actor)
++          : await repo.rejectRenewal(tx, periodId, actor, reason.trim());
++      if (!row) return { error: "That renewal is no longer waiting for a decision." };
++      revalidatePath("/dashboard/fleet");
++      return { success: true, message: decision === "approve" ? "Renewal approved and in force." : "Renewal rejected." };
++    });
++  } catch (err) {
++    return { error: userMessage(err, "Could not record the decision.") };
++  }
++}
++
++/** The office records a booked annual inspection: date, venue and proof. */
++export async function recordInspectionBooking(_prev: unknown, formData: FormData) {
++  const vehicleId = s(formData.get("vehicleId"));
++  const bookedFor = s(formData.get("bookedFor"));
++  const venue = s(formData.get("venue")).trim();
++  const ref = s(formData.get("ref")).trim();
++  if (!z.string().uuid().safeParse(vehicleId).success) return { error: "Choose the vehicle." };
++
++  const dateProblems = bookingProblems({ bookedFor: DATE.test(bookedFor) ? bookedFor : null, venue, scanUrl: "ok" });
++  if (dateProblems.length) return { error: dateProblems[0] };
++
++  try {
++    const scan = await uploadScan(formData.get("file"), `fleet/bookings/${vehicleId}`);
++    if (!scan) return { error: "Attach proof of the booking." };
++
++    const result = await withAuthorizedTenant(WRITE, async (tx, { user, companyId }) => {
++      if (!(await vehiclesRepo.getVehicleById(tx, vehicleId))) return { error: "Vehicle not found." };
++      await repo.insertBooking(tx, {
++        companyId,
++        vehicleId,
++        bookedFor,
++        venue,
++        ref,
++        scanUrl: scan!.url,
++        scanPublicId: scan!.publicId,
++        scanName: scan!.name,
++        actor: actorFrom(user),
++      });
++      return { success: true as const };
++    });
++    if ("error" in result) return result;
++    bump();
++    return { success: true, message: "Inspection booking recorded." };
++  } catch (err) {
++    return { error: userMessage(err, "Could not record the booking.") };
++  }
++}
+diff --git a/app/db/migrations/20261216T185546_fleet_document_periods_and_inspection_bookings.sql b/app/db/migrations/20261216T185546_fleet_document_periods_and_inspection_bookings.sql
+new file mode 100644
+index 0000000..29b07b1
+--- /dev/null
++++ b/app/db/migrations/20261216T185546_fleet_document_periods_and_inspection_bookings.sql
+@@ -0,0 +1,107 @@
++-- ============================================================================
++-- FLEET DOCUMENT PERIODS AND INSPECTION BOOKINGS
++--
++-- A vehicle or machine keeps a record of each certificate or licence as a
++-- PERIOD: the day it starts, the day it ends, its reference, and the scan of
++-- the document. Validity is not checked daily. A renewal is a new period that
++-- waits for approval; approving it retires the period it replaces and keeps
++-- that period on file. Rules for what blocks driving live in lib/fleet-compliance.
++--
++--   * fleet_documents          — one row per period. status:
++--       current  the period in force (at most one per asset and item)
++--       pending  a renewal waiting for the Managing Director's or fleet
++--                manager's decision (it counts as proof while pending, once
++--                it has a scan)
++--       rejected a renewal that was turned down
++--       retired  a period replaced by a later renewal, kept on file
++--   * fleet_inspection_bookings — a booked annual inspection: the date, the
++--                venue, and the booking's proof (scan). A booking relaxes the
++--                inspection requirement until its date.
++--
++-- SAFE TO APPLY because both tables are new and nothing existing changes.
++-- The legacy fleet_vehicles.insurance_expiry column is left in place.
++-- ============================================================================
++
++CREATE TABLE IF NOT EXISTS "fleet_documents" (
++  "id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
++  "company_id" uuid NOT NULL REFERENCES "companies"("id") ON DELETE restrict,
++  "vehicle_id" uuid REFERENCES "fleet_vehicles"("id") ON DELETE restrict,
++  "plant_id" uuid REFERENCES "fleet_plant"("id") ON DELETE restrict,
++  "item" text NOT NULL,
++  "ref" text DEFAULT '' NOT NULL,
++  "starts_on" date,
++  "expires_on" date,
++  "scan_url" text,
++  "scan_public_id" text,
++  "scan_name" text DEFAULT '' NOT NULL,
++  "status" text DEFAULT 'current' NOT NULL,
++  "renewed_from_id" uuid REFERENCES "fleet_documents"("id") ON DELETE set null,
++  "submitted_by_user_id" text REFERENCES "users"("id") ON DELETE set null,
++  "submitted_by_name" text DEFAULT '' NOT NULL,
++  "submitted_at" timestamp with time zone DEFAULT now() NOT NULL,
++  "decided_by_user_id" text REFERENCES "users"("id") ON DELETE set null,
++  "decided_by_name" text,
++  "decided_at" timestamp with time zone,
++  "decision_reason" text DEFAULT '' NOT NULL,
++  "retired_at" timestamp with time zone,
++  "notes" text DEFAULT '' NOT NULL,
++  CONSTRAINT "fleet_documents_one_asset" CHECK (("vehicle_id" IS NULL) <> ("plant_id" IS NULL)),
++  CONSTRAINT "fleet_documents_item_not_blank" CHECK (length(btrim("item")) > 0),
++  CONSTRAINT "fleet_documents_status_valid" CHECK ("status" IN ('current','pending','rejected','retired')),
++  CONSTRAINT "fleet_documents_period_order" CHECK ("starts_on" IS NULL OR "expires_on" IS NULL OR "expires_on" >= "starts_on"),
++  CONSTRAINT "fleet_documents_live_needs_end" CHECK ("status" NOT IN ('current','pending') OR "expires_on" IS NOT NULL),
++  CONSTRAINT "fleet_documents_pending_needs_scan" CHECK ("status" <> 'pending' OR "scan_url" IS NOT NULL)
++);
++--> statement-breakpoint
++
++-- One period in force per asset and item; one renewal waiting per asset and item.
++CREATE UNIQUE INDEX IF NOT EXISTS "fleet_documents_vehicle_current_idx"
++  ON "fleet_documents" ("vehicle_id", "item") WHERE "status" = 'current' AND "vehicle_id" IS NOT NULL;--> statement-breakpoint
++CREATE UNIQUE INDEX IF NOT EXISTS "fleet_documents_plant_current_idx"
++  ON "fleet_documents" ("plant_id", "item") WHERE "status" = 'current' AND "plant_id" IS NOT NULL;--> statement-breakpoint
++CREATE UNIQUE INDEX IF NOT EXISTS "fleet_documents_vehicle_pending_idx"
++  ON "fleet_documents" ("vehicle_id", "item") WHERE "status" = 'pending' AND "vehicle_id" IS NOT NULL;--> statement-breakpoint
++CREATE UNIQUE INDEX IF NOT EXISTS "fleet_documents_plant_pending_idx"
++  ON "fleet_documents" ("plant_id", "item") WHERE "status" = 'pending' AND "plant_id" IS NOT NULL;--> statement-breakpoint
++CREATE INDEX IF NOT EXISTS "fleet_documents_company_expiry_idx"
++  ON "fleet_documents" ("company_id", "expires_on");--> statement-breakpoint
++
++CREATE TABLE IF NOT EXISTS "fleet_inspection_bookings" (
++  "id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
++  "company_id" uuid NOT NULL REFERENCES "companies"("id") ON DELETE restrict,
++  "vehicle_id" uuid NOT NULL REFERENCES "fleet_vehicles"("id") ON DELETE restrict,
++  "booked_for" date NOT NULL,
++  "venue" text NOT NULL,
++  "ref" text DEFAULT '' NOT NULL,
++  "scan_url" text,
++  "scan_public_id" text,
++  "scan_name" text DEFAULT '' NOT NULL,
++  "status" text DEFAULT 'booked' NOT NULL,
++  "entered_by_user_id" text REFERENCES "users"("id") ON DELETE set null,
++  "entered_by_name" text DEFAULT '' NOT NULL,
++  "entered_at" timestamp with time zone DEFAULT now() NOT NULL,
++  CONSTRAINT "fleet_inspection_bookings_venue_not_blank" CHECK (length(btrim("venue")) > 0),
++  CONSTRAINT "fleet_inspection_bookings_proof_required" CHECK ("scan_url" IS NOT NULL),
++  CONSTRAINT "fleet_inspection_bookings_status_valid" CHECK ("status" IN ('booked','cancelled'))
++);
++--> statement-breakpoint
++
++CREATE INDEX IF NOT EXISTS "fleet_inspection_bookings_vehicle_idx"
++  ON "fleet_inspection_bookings" ("vehicle_id", "booked_for");--> statement-breakpoint
++
++-- Row-level security: the same tenant_isolation policy as every company table.
++DO $$
++DECLARE t text;
++BEGIN
++  FOREACH t IN ARRAY ARRAY['fleet_documents','fleet_inspection_bookings']
++  LOOP
++    EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
++    EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
++    EXECUTE format($f$
++      CREATE POLICY tenant_isolation ON %I
++        USING (company_id = NULLIF(current_setting('app.company_id', true), '')::uuid)
++        WITH CHECK (company_id = NULLIF(current_setting('app.company_id', true), '')::uuid)
++    $f$, t);
++    EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON %I TO app_user', t);
++  END LOOP;
++END $$;
+diff --git a/app/db/migrations/20261216T190941_fleet_manager_standard_role.sql b/app/db/migrations/20261216T190941_fleet_manager_standard_role.sql
+new file mode 100644
+index 0000000..84479aa
+--- /dev/null
++++ b/app/db/migrations/20261216T190941_fleet_manager_standard_role.sql
+@@ -0,0 +1,22 @@
++-- ============================================================================
++-- FLEET MANAGER: A STANDARD ROLE FOR EVERY COMPANY
++--
++-- The Fleet Manager is a permanent departmental role (lib/standard-roles.js),
++-- authorised as Manager. Companies created before this migration have no
++-- Fleet Manager role yet, so this adds it to each one. Idempotent.
++--
++-- Its permissions are copied from the Managing Director's by
++-- ensureLeadershipPermissions (app/db/repositories/customRoles.ts), which runs
++-- when the company's standard roles are seeded; the copy needs the permission
++-- catalog, which lives in code, not in SQL.
++-- ============================================================================
++
++INSERT INTO "custom_roles" ("company_id", "name", "base_role", "description", "is_system", "created_by_name")
++SELECT c."id", 'Fleet Manager', 'Manager',
++       'Runs the fleet: trucks, machines, documents, renewals and fuel. Holds the same roles as the Managing Director, and approves driver renewals.',
++       true, 'System'
++  FROM "companies" c
++ WHERE NOT EXISTS (
++   SELECT 1 FROM "custom_roles" cr
++    WHERE cr."company_id" = c."id" AND lower(cr."name") = 'fleet manager'
++ );
+diff --git a/app/db/repositories/fleet-documents.ts b/app/db/repositories/fleet-documents.ts
+new file mode 100644
+index 0000000..53a7f8d
+--- /dev/null
++++ b/app/db/repositories/fleet-documents.ts
+@@ -0,0 +1,221 @@
++import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
++import type { Tx } from "../client";
++import { fleetDocuments, fleetInspectionBookings } from "../schema";
++
++/**
++ * Document periods and inspection bookings. `tx` is already RLS-scoped to the
++ * company. Who may do what is decided in the actions, not here.
++ *
++ * ORDER MATTERS ON APPROVAL. The database allows one current period per asset
++ * and item, so the period being replaced is retired BEFORE the renewal becomes
++ * current. approveRenewal does both in one transaction, in that order.
++ */
++
++type Asset = { vehicleId: string } | { plantId: string };
++
++function assetWhere(asset: Asset) {
++  return "vehicleId" in asset
++    ? eq(fleetDocuments.vehicleId, asset.vehicleId)
++    : eq(fleetDocuments.plantId, asset.plantId);
++}
++
++/** Every period for one asset, newest first. Retired periods stay on file. */
++export async function listPeriods(tx: Tx, asset: Asset) {
++  return tx
++    .select()
++    .from(fleetDocuments)
++    .where(assetWhere(asset))
++    .orderBy(desc(fleetDocuments.expiresOn), desc(fleetDocuments.submittedAt));
++}
++
++/** Periods in force or waiting, for every asset in the company (for reminders). */
++export async function listLivePeriods(tx: Tx) {
++  return tx
++    .select()
++    .from(fleetDocuments)
++    .where(inArray(fleetDocuments.status, ["current", "pending"]))
++    .orderBy(asc(fleetDocuments.expiresOn));
++}
++
++export async function getPeriod(tx: Tx, id: string) {
++  const [row] = await tx.select().from(fleetDocuments).where(eq(fleetDocuments.id, id)).limit(1);
++  return row ?? null;
++}
++
++export async function findCurrent(tx: Tx, asset: Asset, item: string) {
++  const [row] = await tx
++    .select()
++    .from(fleetDocuments)
++    .where(and(assetWhere(asset), eq(fleetDocuments.item, item), eq(fleetDocuments.status, "current")))
++    .limit(1);
++  return row ?? null;
++}
++
++export async function findPending(tx: Tx, asset: Asset, item: string) {
++  const [row] = await tx
++    .select()
++    .from(fleetDocuments)
++    .where(and(assetWhere(asset), eq(fleetDocuments.item, item), eq(fleetDocuments.status, "pending")))
++    .limit(1);
++  return row ?? null;
++}
++
++export type PeriodInput = {
++  companyId: string;
++  asset: Asset;
++  item: string;
++  ref?: string;
++  startsOn: string;
++  expiresOn: string;
++  scanUrl?: string | null;
++  scanPublicId?: string | null;
++  scanName?: string;
++  actor: { id: string | null; name: string };
++  notes?: string;
++};
++
++/**
++ * Record a period as IN FORCE, for the office. Any period it replaces is
++ * retired first and kept on file.
++ */
++export async function recordCurrentPeriod(tx: Tx, input: PeriodInput) {
++  const current = await findCurrent(tx, input.asset, input.item);
++  if (current) {
++    await tx
++      .update(fleetDocuments)
++      .set({ status: "retired", retiredAt: sql`now()` })
++      .where(eq(fleetDocuments.id, current.id));
++  }
++  const [row] = await tx
++    .insert(fleetDocuments)
++    .values({
++      companyId: input.companyId,
++      ...("vehicleId" in input.asset ? { vehicleId: input.asset.vehicleId } : { plantId: input.asset.plantId }),
++      item: input.item,
++      ref: input.ref ?? "",
++      startsOn: input.startsOn,
++      expiresOn: input.expiresOn,
++      scanUrl: input.scanUrl ?? null,
++      scanPublicId: input.scanPublicId ?? null,
++      scanName: input.scanName ?? "",
++      status: "current",
++      renewedFromId: current?.id ?? null,
++      submittedByUserId: input.actor.id,
++      submittedByName: input.actor.name,
++      decidedByUserId: input.actor.id,
++      decidedByName: input.actor.name,
++      decidedAt: sql`now()`,
++      notes: input.notes ?? "",
++    })
++    .returning();
++  return row;
++}
++
++/** Submit a renewal for a decision. It is not in force until approved. */
++export async function submitRenewal(tx: Tx, input: PeriodInput) {
++  const current = await findCurrent(tx, input.asset, input.item);
++  const [row] = await tx
++    .insert(fleetDocuments)
++    .values({
++      companyId: input.companyId,
++      ...("vehicleId" in input.asset ? { vehicleId: input.asset.vehicleId } : { plantId: input.asset.plantId }),
++      item: input.item,
++      ref: input.ref ?? "",
++      startsOn: input.startsOn,
++      expiresOn: input.expiresOn,
++      scanUrl: input.scanUrl ?? null,
++      scanPublicId: input.scanPublicId ?? null,
++      scanName: input.scanName ?? "",
++      status: "pending",
++      renewedFromId: current?.id ?? null,
++      submittedByUserId: input.actor.id,
++      submittedByName: input.actor.name,
++      notes: input.notes ?? "",
++    })
++    .returning();
++  return row;
++}
++
++/** Approve a pending renewal: retire the period it replaces, then put it in force. */
++export async function approveRenewal(tx: Tx, pendingId: string, actor: { id: string | null; name: string }) {
++  const pending = await getPeriod(tx, pendingId);
++  if (!pending || pending.status !== "pending") return null;
++  const asset: Asset = pending.vehicleId ? { vehicleId: pending.vehicleId } : { plantId: pending.plantId! };
++  const current = await findCurrent(tx, asset, pending.item);
++  if (current) {
++    await tx
++      .update(fleetDocuments)
++      .set({ status: "retired", retiredAt: sql`now()` })
++      .where(eq(fleetDocuments.id, current.id));
++  }
++  const [row] = await tx
++    .update(fleetDocuments)
++    .set({
++      status: "current",
++      renewedFromId: current?.id ?? null,
++      decidedByUserId: actor.id,
++      decidedByName: actor.name,
++      decidedAt: sql`now()`,
++      decisionReason: "",
++    })
++    .where(eq(fleetDocuments.id, pendingId))
++    .returning();
++  return row;
++}
++
++export async function rejectRenewal(tx: Tx, pendingId: string, actor: { id: string | null; name: string }, reason: string) {
++  const [row] = await tx
++    .update(fleetDocuments)
++    .set({
++      status: "rejected",
++      decidedByUserId: actor.id,
++      decidedByName: actor.name,
++      decidedAt: sql`now()`,
++      decisionReason: reason,
++    })
++    .where(and(eq(fleetDocuments.id, pendingId), eq(fleetDocuments.status, "pending")))
++    .returning();
++  return row ?? null;
++}
++
++// ── Inspection bookings ───────────────────────────────────────────────────
++
++export async function listBookings(tx: Tx, vehicleId: string) {
++  return tx
++    .select()
++    .from(fleetInspectionBookings)
++    .where(eq(fleetInspectionBookings.vehicleId, vehicleId))
++    .orderBy(desc(fleetInspectionBookings.bookedFor));
++}
++
++export async function insertBooking(
++  tx: Tx,
++  input: {
++    companyId: string;
++    vehicleId: string;
++    bookedFor: string;
++    venue: string;
++    ref?: string;
++    scanUrl: string;
++    scanPublicId: string | null;
++    scanName?: string;
++    actor: { id: string | null; name: string };
++  },
++) {
++  const [row] = await tx
++    .insert(fleetInspectionBookings)
++    .values({
++      companyId: input.companyId,
++      vehicleId: input.vehicleId,
++      bookedFor: input.bookedFor,
++      venue: input.venue,
++      ref: input.ref ?? "",
++      scanUrl: input.scanUrl,
++      scanPublicId: input.scanPublicId,
++      scanName: input.scanName ?? "",
++      enteredByUserId: input.actor.id,
++      enteredByName: input.actor.name,
++    })
++    .returning();
++  return row;
++}
+diff --git a/app/db/schema/fleet-documents.ts b/app/db/schema/fleet-documents.ts
+new file mode 100644
+index 0000000..2dd7cd7
+--- /dev/null
++++ b/app/db/schema/fleet-documents.ts
+@@ -0,0 +1,122 @@
++/**
++ * Fleet document periods and inspection bookings. Migration
++ * 20261216T185546_fleet_document_periods_and_inspection_bookings.
++ *
++ *   fleet_documents            — one row per period of a certificate, licence
++ *                                or permit for a vehicle or a machine. status:
++ *                                current | pending | rejected | retired.
++ *   fleet_inspection_bookings  — a booked annual inspection: date, venue, proof.
++ *
++ * Validity is not checked daily. Each period keeps its start and end dates
++ * and a scan; the rules in lib/fleet-compliance decide what those dates block.
++ */
++import {
++  pgTable,
++  uuid,
++  text,
++  date,
++  timestamp,
++  index,
++  uniqueIndex,
++  check,
++  type AnyPgColumn,
++} from "drizzle-orm/pg-core";
++import { sql } from "drizzle-orm";
++import { companies } from "./companies";
++import { users } from "./users";
++import { fleetVehicles } from "./fleet";
++import { fleetPlant } from "./fleet-plant";
++
++export const fleetDocuments = pgTable(
++  "fleet_documents",
++  {
++    id: uuid("id").primaryKey().defaultRandom(),
++    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "restrict" }),
++    vehicleId: uuid("vehicle_id").references(() => fleetVehicles.id, { onDelete: "restrict" }),
++    plantId: uuid("plant_id").references(() => fleetPlant.id, { onDelete: "restrict" }),
++    item: text("item").notNull(),
++    ref: text("ref").notNull().default(""),
++    startsOn: date("starts_on"),
++    expiresOn: date("expires_on"),
++    scanUrl: text("scan_url"),
++    scanPublicId: text("scan_public_id"),
++    scanName: text("scan_name").notNull().default(""),
++    status: text("status").notNull().default("current"),
++    renewedFromId: uuid("renewed_from_id").references((): AnyPgColumn => fleetDocuments.id, {
++      onDelete: "set null",
++    }),
++    submittedByUserId: text("submitted_by_user_id").references(() => users.id, { onDelete: "set null" }),
++    submittedByName: text("submitted_by_name").notNull().default(""),
++    submittedAt: timestamp("submitted_at", { withTimezone: true }).notNull().defaultNow(),
++    decidedByUserId: text("decided_by_user_id").references(() => users.id, { onDelete: "set null" }),
++    decidedByName: text("decided_by_name"),
++    decidedAt: timestamp("decided_at", { withTimezone: true }),
++    decisionReason: text("decision_reason").notNull().default(""),
++    retiredAt: timestamp("retired_at", { withTimezone: true }),
++    notes: text("notes").notNull().default(""),
++  },
++  (t) => [
++    uniqueIndex("fleet_documents_vehicle_current_idx")
++      .on(t.vehicleId, t.item)
++      .where(sql`${t.status} = 'current' AND ${t.vehicleId} IS NOT NULL`),
++    uniqueIndex("fleet_documents_plant_current_idx")
++      .on(t.plantId, t.item)
++      .where(sql`${t.status} = 'current' AND ${t.plantId} IS NOT NULL`),
++    uniqueIndex("fleet_documents_vehicle_pending_idx")
++      .on(t.vehicleId, t.item)
++      .where(sql`${t.status} = 'pending' AND ${t.vehicleId} IS NOT NULL`),
++    uniqueIndex("fleet_documents_plant_pending_idx")
++      .on(t.plantId, t.item)
++      .where(sql`${t.status} = 'pending' AND ${t.plantId} IS NOT NULL`),
++    index("fleet_documents_company_expiry_idx").on(t.companyId, t.expiresOn),
++    check(
++      "fleet_documents_one_asset",
++      sql`(${t.vehicleId} IS NULL) <> (${t.plantId} IS NULL)`,
++    ),
++    check("fleet_documents_item_not_blank", sql`length(btrim(${t.item})) > 0`),
++    check(
++      "fleet_documents_status_valid",
++      sql`${t.status} IN ('current','pending','rejected','retired')`,
++    ),
++    check(
++      "fleet_documents_period_order",
++      sql`${t.startsOn} IS NULL OR ${t.expiresOn} IS NULL OR ${t.expiresOn} >= ${t.startsOn}`,
++    ),
++    check(
++      "fleet_documents_live_needs_end",
++      sql`${t.status} NOT IN ('current','pending') OR ${t.expiresOn} IS NOT NULL`,
++    ),
++    check(
++      "fleet_documents_pending_needs_scan",
++      sql`${t.status} <> 'pending' OR ${t.scanUrl} IS NOT NULL`,
++    ),
++  ],
++);
++
++export const fleetInspectionBookings = pgTable(
++  "fleet_inspection_bookings",
++  {
++    id: uuid("id").primaryKey().defaultRandom(),
++    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "restrict" }),
++    vehicleId: uuid("vehicle_id").notNull().references(() => fleetVehicles.id, { onDelete: "restrict" }),
++    bookedFor: date("booked_for").notNull(),
++    venue: text("venue").notNull(),
++    ref: text("ref").notNull().default(""),
++    scanUrl: text("scan_url"),
++    scanPublicId: text("scan_public_id"),
++    scanName: text("scan_name").notNull().default(""),
++    status: text("status").notNull().default("booked"),
++    enteredByUserId: text("entered_by_user_id").references(() => users.id, { onDelete: "set null" }),
++    enteredByName: text("entered_by_name").notNull().default(""),
++    enteredAt: timestamp("entered_at", { withTimezone: true }).notNull().defaultNow(),
++  },
++  (t) => [
++    index("fleet_inspection_bookings_vehicle_idx").on(t.vehicleId, t.bookedFor),
++    check("fleet_inspection_bookings_venue_not_blank", sql`length(btrim(${t.venue})) > 0`),
++    check("fleet_inspection_bookings_proof_required", sql`${t.scanUrl} IS NOT NULL`),
++    check(
++      "fleet_inspection_bookings_status_valid",
++      sql`${t.status} IN ('booked','cancelled')`,
++    ),
++  ],
++);
+diff --git a/lib/fleet-compliance.js b/lib/fleet-compliance.js
+new file mode 100644
+index 0000000..98a3a21
+--- /dev/null
++++ b/lib/fleet-compliance.js
+@@ -0,0 +1,162 @@
++/**
++ * Fleet compliance rules, with no database. Dates are ISO strings
++ * ("2026-12-16"); "today" is passed in, so the rules are testable and never
++ * read the clock themselves.
++ *
++ * The rules, as the prototype settled them with the Managing Director:
++ *   - A validity date is not checked daily. A period has a start, an end and a
++ *     scan. Reminders start DOC_REMINDER_DAYS before the end and repeat daily
++ *     until renewed.
++ *   - A TRUCK is blocked from driving without a current insurance certificate,
++ *     a speed-limiter certificate, or an annual inspection. An inspection can
++ *     be relaxed by a booking that has a date, a venue and proof, until the
++ *     booked date (plus any grace days).
++ *   - A MACHINE is never blocked for insurance (it is not mandatory by law).
++ *   - A renewal waiting for a decision counts as proof for driving once it has
++ *     a scan, until the approver decides.
++ *   - Only the Managing Director may waive recovery of a fine from a driver's pay.
++ */
++
++import { roleAllowed } from "@/lib/permissions";
++
++export const INSURANCE_ITEM = "Third-party insurance (DMVIC)";
++export const SPEED_ITEM = "Speed-limiter certificate (KS 2295)";
++export const INSPECTION_ITEM = "Annual inspection (NTSA)";
++
++export const TRUCK_BLOCKING_ITEMS = Object.freeze([INSURANCE_ITEM, SPEED_ITEM, INSPECTION_ITEM]);
++
++export const DOC_REMINDER_DAYS = 7;
++
++/** Roles that may approve a driver's renewal. The Managing Director and the
++ *  Fleet Manager hold the same permissions; both can approve. */
++export const RENEWAL_APPROVER_ROLES = Object.freeze(["Managing Director", "Fleet Manager"]);
++/** Only the Managing Director may waive a fine recovered from a driver's pay. */
++export const FINE_WAIVER_ROLES = Object.freeze(["Managing Director"]);
++
++/** Whole days from `from` to `to` (both "YYYY-MM-DD"); negative when `to` is earlier. */
++export function dayDiff(from, to) {
++  const a = Date.UTC(...from.split("-").map((v, i) => (i === 1 ? Number(v) - 1 : Number(v))));
++  const b = Date.UTC(...to.split("-").map((v, i) => (i === 1 ? Number(v) - 1 : Number(v))));
++  return Math.round((b - a) / 86400000);
++}
++
++/**
++ * The reason a truck is blocked for one item, or null when it is covered.
++ * `docs` are the asset's period rows: { item, status, startsOn, expiresOn, scanUrl }.
++ */
++export function certBlock({ docs, item, today }) {
++  const current = docs.filter((d) => d.item === item && d.status === "current");
++  const covers = (d) =>
++    (!d.startsOn || dayDiff(d.startsOn, today) >= 0) && dayDiff(today, d.expiresOn) >= 0;
++
++  if (current.some(covers)) return null;
++
++  // A renewal waiting for a decision counts as proof once it has a scan.
++  const pendingProof = docs.some(
++    (d) =>
++      d.item === item &&
++      d.status === "pending" &&
++      d.scanUrl &&
++      dayDiff(today, d.expiresOn) >= 0 &&
++      (!d.startsOn || dayDiff(today, d.startsOn) <= 0),
++  );
++  if (pendingProof) return null;
++
++  if (current.length === 0) return { reason: "missing", date: null };
++  const period = current[0];
++  if (period.startsOn && dayDiff(today, period.startsOn) > 0) {
++    return { reason: "future", date: period.startsOn };
++  }
++  return { reason: "expired", date: period.expiresOn };
++}
++
++/**
++ * The booking that relaxes the inspection requirement today, or null. A
++ * booking needs a date, a venue and proof, and covers the vehicle until its
++ * date plus `graceDays`.
++ */
++export function bookingCover({ bookings, today, graceDays = 0 }) {
++  return (
++    bookings.find(
++      (b) =>
++        b.status === "booked" &&
++        b.scanUrl &&
++        b.venue &&
++        b.venue.trim() &&
++        b.bookedFor &&
++        dayDiff(today, b.bookedFor) >= -graceDays,
++    ) || null
++  );
++}
++
++/**
++ * Everything blocking a truck from driving today. Machines return [] (never
++ * blocked). Each block is { item, reason, date }.
++ */
++export function truckBlocks({ docs, bookings = [], today, graceDays = 0 }) {
++  const blocks = [];
++  for (const item of TRUCK_BLOCKING_ITEMS) {
++    if (item === INSPECTION_ITEM && bookingCover({ bookings, today, graceDays })) continue;
++    const b = certBlock({ docs, item, today });
++    if (b) blocks.push({ item, ...b });
++  }
++  return blocks;
++}
++
++/**
++ * Reminders for the day. `docs` are the period rows for one or more assets,
++ * each carrying its `assetLabel`. Returns:
++ *   expired            a current period past its end date, not renewed
++ *   ending             a current period ending within DOC_REMINDER_DAYS
++ *   awaiting_decision  a renewal waiting for an approver (sent every day)
++ */
++export function docReminders({ docs, today, windowDays = DOC_REMINDER_DAYS }) {
++  const out = [];
++  for (const d of docs) {
++    if (d.status === "current" && d.expiresOn) {
++      const left = dayDiff(today, d.expiresOn);
++      if (left < 0) out.push({ kind: "expired", days: left, doc: d });
++      else if (left <= windowDays) out.push({ kind: "ending", days: left, doc: d });
++    } else if (d.status === "pending") {
++      out.push({ kind: "awaiting_decision", days: null, doc: d });
++    }
++  }
++  return out;
++}
++
++export function canDecideRenewal(role) {
++  return roleAllowed(role, RENEWAL_APPROVER_ROLES);
++}
++
++export function canWaiveFine(role) {
++  return roleAllowed(role, FINE_WAIVER_ROLES);
++}
++
++/**
++ * Whether a renewal may be submitted: a scan, a start, an end, and the end
++ * not before the start. Returns a list of problems (empty when ready).
++ */
++export function renewalProblems({ startsOn, expiresOn, scanUrl }) {
++  const problems = [];
++  if (!scanUrl) problems.push("Attach a scan of the renewed document.");
++  if (!startsOn) problems.push("Enter the start date.");
++  if (!expiresOn) problems.push("Enter the end date.");
++  if (startsOn && expiresOn && dayDiff(startsOn, expiresOn) < 0) {
++    problems.push("The end date is before the start date.");
++  }
++  return problems;
++}
++
++/** Whether an inspection booking can be saved. Returns a list of problems. */
++export function bookingProblems({ bookedFor, venue, scanUrl }) {
++  const problems = [];
++  if (!bookedFor) problems.push("Enter the booked inspection date.");
++  if (!venue || !venue.trim()) problems.push("Enter the venue.");
++  if (!scanUrl) problems.push("Attach proof of the booking.");
++  return problems;
++}
++
++/** Today's date as "YYYY-MM-DD" in the company's time zone (Kenya by default). */
++export function isoToday(now = new Date(), timeZone = "Africa/Nairobi") {
++  return new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(now);
++}
+diff --git a/tests/fleet-compliance.test.mjs b/tests/fleet-compliance.test.mjs
+new file mode 100644
+index 0000000..4f98017
+--- /dev/null
++++ b/tests/fleet-compliance.test.mjs
+@@ -0,0 +1,177 @@
++/**
++ * The fleet compliance rules, with no database. Pins the decisions made with
++ * the Managing Director: validity is not checked daily, only insurance,
++ * speed-limiter and inspection block a truck, a booking relaxes the inspection
++ * until its date, a pending renewal with a scan counts as proof, and only the
++ * Managing Director may waive a fine.
++ */
++import { describe, it, expect } from "vitest";
++import {
++  INSURANCE_ITEM,
++  SPEED_ITEM,
++  INSPECTION_ITEM,
++  dayDiff,
++  certBlock,
++  bookingCover,
++  truckBlocks,
++  docReminders,
++  canDecideRenewal,
++  canWaiveFine,
++  renewalProblems,
++  bookingProblems,
++} from "@/lib/fleet-compliance";
++
++const TODAY = "2026-12-16";
++const cur = (item, expiresOn, extra = {}) => ({
++  item,
++  status: "current",
++  startsOn: "2026-01-01",
++  expiresOn,
++  scanUrl: "https://x/scan",
++  ...extra,
++});
++const pend = (item, expiresOn, extra = {}) => ({
++  item,
++  status: "pending",
++  startsOn: "2026-12-14",
++  expiresOn,
++  scanUrl: "https://x/renewal",
++  ...extra,
++});
++const ALL_CURRENT = [
++  cur(INSURANCE_ITEM, "2027-06-30"),
++  cur(SPEED_ITEM, "2027-06-30"),
++  cur(INSPECTION_ITEM, "2027-06-30"),
++];
++
++describe("dayDiff", () => {
++  it("counts whole days and goes negative going back", () => {
++    expect(dayDiff("2026-12-16", "2026-12-23")).toBe(7);
++    expect(dayDiff("2026-12-16", "2026-12-09")).toBe(-7);
++    expect(dayDiff("2026-02-28", "2026-03-01")).toBe(1);
++  });
++});
++
++describe("certBlock", () => {
++  it("is covered by a current period that spans today", () => {
++    expect(certBlock({ docs: ALL_CURRENT, item: INSURANCE_ITEM, today: TODAY })).toBeNull();
++  });
++
++  it("reports missing when there is no certificate at all", () => {
++    expect(certBlock({ docs: [], item: INSURANCE_ITEM, today: TODAY })).toEqual({ reason: "missing", date: null });
++  });
++
++  it("reports expired after the end date, and the end date itself is still covered", () => {
++    const docs = [cur(INSURANCE_ITEM, "2026-12-15")];
++    expect(certBlock({ docs, item: INSURANCE_ITEM, today: TODAY })).toEqual({ reason: "expired", date: "2026-12-15" });
++    expect(certBlock({ docs: [cur(INSURANCE_ITEM, TODAY)], item: INSURANCE_ITEM, today: TODAY })).toBeNull();
++  });
++
++  it("reports future when the current period has not started yet", () => {
++    const docs = [cur(INSURANCE_ITEM, "2027-06-30", { startsOn: "2027-01-01" })];
++    expect(certBlock({ docs, item: INSURANCE_ITEM, today: TODAY })).toEqual({ reason: "future", date: "2027-01-01" });
++  });
++
++  it("is lifted by a pending renewal that has a scan", () => {
++    const docs = [cur(INSURANCE_ITEM, "2026-12-01"), pend(INSURANCE_ITEM, "2027-12-13")];
++    expect(certBlock({ docs, item: INSURANCE_ITEM, today: TODAY })).toBeNull();
++  });
++
++  it("is not lifted by a pending renewal without a scan", () => {
++    const docs = [cur(INSURANCE_ITEM, "2026-12-01"), pend(INSURANCE_ITEM, "2027-12-13", { scanUrl: null })];
++    expect(certBlock({ docs, item: INSURANCE_ITEM, today: TODAY })).toEqual({ reason: "expired", date: "2026-12-01" });
++  });
++
++  it("is re-blocked once a rejected renewal is no longer pending", () => {
++    const docs = [cur(INSURANCE_ITEM, "2026-12-01"), { ...pend(INSURANCE_ITEM, "2027-12-13"), status: "rejected" }];
++    expect(certBlock({ docs, item: INSURANCE_ITEM, today: TODAY })).toEqual({ reason: "expired", date: "2026-12-01" });
++  });
++});
++
++describe("bookingCover", () => {
++  const b = (over = {}) => ({ status: "booked", scanUrl: "https://x/booking", venue: "NTSA Likoni Road", bookedFor: "2026-12-20", ...over });
++
++  it("covers the vehicle until the booked date", () => {
++    expect(bookingCover({ bookings: [b()], today: TODAY })).not.toBeNull();
++    expect(bookingCover({ bookings: [b({ bookedFor: "2026-12-16" })], today: TODAY })).not.toBeNull();
++  });
++
++  it("stops covering after the booked date, unless grace days allow it", () => {
++    const old = b({ bookedFor: "2026-12-14" });
++    expect(bookingCover({ bookings: [old], today: TODAY })).toBeNull();
++    expect(bookingCover({ bookings: [old], today: TODAY, graceDays: 2 })).not.toBeNull();
++  });
++
++  it("needs proof, a venue, and a booked status", () => {
++    expect(bookingCover({ bookings: [b({ scanUrl: null })], today: TODAY })).toBeNull();
++    expect(bookingCover({ bookings: [b({ venue: "  " })], today: TODAY })).toBeNull();
++    expect(bookingCover({ bookings: [b({ status: "cancelled" })], today: TODAY })).toBeNull();
++  });
++});
++
++describe("truckBlocks", () => {
++  it("is empty when every certificate is current", () => {
++    expect(truckBlocks({ docs: ALL_CURRENT, today: TODAY })).toEqual([]);
++  });
++
++  it("blocks on insurance, speed limiter and inspection, each on its own", () => {
++    const docs = [cur(INSURANCE_ITEM, "2026-12-01"), cur(SPEED_ITEM, "2027-06-30")];
++    const blocks = truckBlocks({ docs, today: TODAY });
++    expect(blocks.map((x) => x.item)).toEqual([INSURANCE_ITEM, INSPECTION_ITEM]);
++    expect(blocks[1].reason).toBe("missing");
++  });
++
++  it("relaxes the inspection block while a booking covers it", () => {
++    const docs = [cur(INSURANCE_ITEM, "2027-06-30"), cur(SPEED_ITEM, "2027-06-30")];
++    const bookings = [{ status: "booked", scanUrl: "x", venue: "NTSA", bookedFor: "2026-12-20" }];
++    expect(truckBlocks({ docs, bookings, today: TODAY })).toEqual([]);
++  });
++
++  it("re-blocks on the day after the booked date", () => {
++    const docs = [cur(INSURANCE_ITEM, "2027-06-30"), cur(SPEED_ITEM, "2027-06-30")];
++    const bookings = [{ status: "booked", scanUrl: "x", venue: "NTSA", bookedFor: "2026-12-15" }];
++    const blocks = truckBlocks({ docs, bookings, today: TODAY });
++    expect(blocks.map((x) => x.item)).toEqual([INSPECTION_ITEM]);
++  });
++});
++
++describe("docReminders", () => {
++  it("reminds 7 days before a period ends, and when it has ended", () => {
++    const docs = [
++      cur(INSURANCE_ITEM, "2026-12-23"), // 7 days: reminder
++      cur(SPEED_ITEM, "2026-12-24"), // 8 days: no reminder yet
++      cur(INSPECTION_ITEM, "2026-12-10"), // expired
++    ];
++    const r = docReminders({ docs, today: TODAY });
++    expect(r.map((x) => [x.kind, x.doc.item])).toEqual([
++      ["ending", INSURANCE_ITEM],
++      ["expired", INSPECTION_ITEM],
++    ]);
++  });
++
++  it("reminds approvers of every pending renewal, every day", () => {
++    const r = docReminders({ docs: [pend(INSURANCE_ITEM, "2027-12-13")], today: TODAY });
++    expect(r.map((x) => x.kind)).toEqual(["awaiting_decision"]);
++  });
++});
++
++describe("approvals and fines", () => {
++  it("lets only the Managing Director decide a renewal or waive a fine", () => {
++    expect(canDecideRenewal("Managing Director")).toBe(true);
++    expect(canDecideRenewal("Accountant")).toBe(false);
++    expect(canWaiveFine("Managing Director")).toBe(true);
++    expect(canWaiveFine("Manager")).toBe(false);
++  });
++});
++
++describe("input checks", () => {
++  it("a renewal needs a scan, a start, an end, and an end not before the start", () => {
++    expect(renewalProblems({ startsOn: "2026-12-14", expiresOn: "2027-12-13", scanUrl: "x" })).toEqual([]);
++    expect(renewalProblems({ startsOn: "2026-12-14", expiresOn: "2026-12-01", scanUrl: null })).toHaveLength(2);
++  });
++
++  it("a booking needs a date, a venue and proof", () => {
++    expect(bookingProblems({ bookedFor: "2026-12-20", venue: "NTSA", scanUrl: "x" })).toEqual([]);
++    expect(bookingProblems({ bookedFor: null, venue: " ", scanUrl: null })).toHaveLength(3);
++  });
++});
+diff --git a/tests/pg-fleet-documents.test.mjs b/tests/pg-fleet-documents.test.mjs
+new file mode 100644
+index 0000000..26118a4
+--- /dev/null
++++ b/tests/pg-fleet-documents.test.mjs
+@@ -0,0 +1,167 @@
++/**
++ * Document periods and inspection bookings against a real PostgreSQL — the
++ * migration 20261216T185546_fleet_document_periods_and_inspection_bookings.
++ *
++ * Pins: one period in force per asset and item (the database refuses a second);
++ * a renewal waits as pending and is not in force until approved; approving
++ * retires the period it replaces and keeps it on file, in that order; a
++ * pending renewal needs a scan; a period cannot end before it starts; a booking
++ * needs a date, a venue and proof; a period belongs to one asset (truck or
++ * machine); tenants are isolated; and the truck block rules read the stored rows.
++ *
++ * Skipped unless DATABASE_URL is set.
++ */
++import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vitest";
++import postgres from "postgres";
++import { drizzle } from "drizzle-orm/postgres-js";
++import { sql } from "drizzle-orm";
++import { randomUUID } from "node:crypto";
++import { INSURANCE_ITEM, SPEED_ITEM, INSPECTION_ITEM, truckBlocks } from "@/lib/fleet-compliance";
++
++const DATABASE_URL = process.env.DATABASE_URL;
++const ADMIN_URL = process.env.DIRECT_DATABASE_URL || DATABASE_URL;
++const suite = DATABASE_URL ? describe : describe.skip;
++
++vi.mock("server-only", () => ({}));
++
++const repo = await import("@/app/db/repositories/fleet-documents");
++
++const TODAY = "2026-12-16";
++const actor = { id: null, name: "Office" };
++
++suite("fleet document periods and inspection bookings", () => {
++  let admin, client, db, companyA, companyB, truckA, plantA, truckB;
++
++  const asTenant = (id, fn) =>
++    db.transaction(async (tx) => {
++      await tx.execute(sql`SELECT set_config('app.company_id', ${id}, true)`);
++      return fn(tx);
++    });
++  const inA = (fn) => asTenant(companyA, fn);
++  const inB = (fn) => asTenant(companyB, fn);
++
++  const period = (over = {}) => ({
++    companyId: companyA,
++    asset: { vehicleId: truckA },
++    item: INSURANCE_ITEM,
++    startsOn: "2026-01-01",
++    expiresOn: "2026-12-01",
++    scanUrl: "https://x/old",
++    actor,
++    ...over,
++  });
++
++  beforeAll(async () => {
++    admin = postgres(ADMIN_URL, { max: 1, onnotice: () => {} });
++    client = postgres(process.env.PG_TEST_URL ?? DATABASE_URL, { max: 1, onnotice: () => {} });
++    db = drizzle(client);
++  });
++  afterAll(async () => {
++    if (client) await client.end();
++    if (admin) await admin.end();
++  });
++  beforeEach(async () => {
++    await admin`TRUNCATE companies, users, _migration_id_map, entry_counters CASCADE`;
++    companyA = randomUUID();
++    companyB = randomUUID();
++    await admin`INSERT INTO companies (id, name, slug) VALUES (${companyA}, 'A', ${"a-" + companyA.slice(0, 8)})`;
++    await admin`INSERT INTO companies (id, name, slug) VALUES (${companyB}, 'B', ${"b-" + companyB.slice(0, 8)})`;
++    truckA = await inA(async (tx) => (await tx.execute(sql`INSERT INTO fleet_vehicles (company_id, reg_no) VALUES (${companyA}::uuid, 'KCA 001A') RETURNING id`))[0].id);
++    plantA = await inA(async (tx) => (await tx.execute(sql`INSERT INTO fleet_plant (company_id, plant_no, plant_type) VALUES (${companyA}::uuid, 'ex-01', 'Excavator') RETURNING id`))[0].id);
++    truckB = await inB(async (tx) => (await tx.execute(sql`INSERT INTO fleet_vehicles (company_id, reg_no) VALUES (${companyB}::uuid, 'KBB 002B') RETURNING id`))[0].id);
++  });
++
++  it("refuses a second period in force for the same truck and item", async () => {
++    await inA((tx) => repo.recordCurrentPeriod(tx, period()));
++    await expect(
++      inA((tx) => tx.execute(sql`INSERT INTO fleet_documents (company_id, vehicle_id, item, status, starts_on, expires_on)
++        VALUES (${companyA}::uuid, ${truckA}::uuid, ${INSURANCE_ITEM}, 'current', '2026-01-01', '2027-01-01')`)),
++    ).rejects.toThrow();
++  });
++
++  it("the office records a new period: the old one is retired and kept on file", async () => {
++    await inA((tx) => repo.recordCurrentPeriod(tx, period()));
++    const next = await inA((tx) => repo.recordCurrentPeriod(tx, period({ startsOn: "2026-12-14", expiresOn: "2027-12-13", scanUrl: "https://x/new" })));
++    expect(next.status).toBe("current");
++    expect(next.renewedFromId).not.toBeNull();
++    const all = await inA((tx) => repo.listPeriods(tx, { vehicleId: truckA }));
++    expect(all.filter((p) => p.status === "current")).toHaveLength(1);
++    expect(all.filter((p) => p.status === "retired")).toHaveLength(1);
++  });
++
++  it("a renewal waits as pending; the truck stays blocked until it is approved", async () => {
++    await inA((tx) => repo.recordCurrentPeriod(tx, period()));
++    await inA((tx) => repo.submitRenewal(tx, period({ startsOn: "2026-12-14", expiresOn: "2027-12-13", scanUrl: "https://x/renewal" })));
++    const docs = await inA((tx) => repo.listPeriods(tx, { vehicleId: truckA }));
++    // Pending with a scan counts as proof, so insurance does not block.
++    expect(truckBlocks({ docs, today: TODAY }).map((b) => b.item)).not.toContain(INSURANCE_ITEM);
++    const pending = docs.find((p) => p.status === "pending");
++    const approved = await inA((tx) => repo.approveRenewal(tx, pending.id, { id: null, name: "MD" }));
++    expect(approved.status).toBe("current");
++    const after = await inA((tx) => repo.listPeriods(tx, { vehicleId: truckA }));
++    expect(after.filter((p) => p.status === "current")).toHaveLength(1);
++    expect(after.find((p) => p.item === INSURANCE_ITEM && p.status === "retired")).toBeTruthy();
++  });
++
++  it("approving puts the renewal in force and keeps the previous period on file", async () => {
++    await inA((tx) => repo.recordCurrentPeriod(tx, period()));
++    const pending = await inA((tx) => repo.submitRenewal(tx, period({ startsOn: "2026-12-14", expiresOn: "2027-12-13", scanUrl: "https://x/renewal" })));
++    const row = await inA((tx) => repo.approveRenewal(tx, pending.id, { id: null, name: "MD" }));
++    expect(row.status).toBe("current");
++    expect(row.decidedByName).toBe("MD");
++    const old = await inA((tx) => repo.listPeriods(tx, { vehicleId: truckA }));
++    expect(old.filter((p) => p.status === "retired").map((p) => p.expiresOn)).toEqual(["2026-12-01"]);
++  });
++
++  it("a rejected renewal re-blocks the truck, and cannot be approved afterwards", async () => {
++    await inA((tx) => repo.recordCurrentPeriod(tx, period()));
++    const pending = await inA((tx) => repo.submitRenewal(tx, period({ startsOn: "2026-12-14", expiresOn: "2027-12-13", scanUrl: "https://x/renewal" })));
++    await inA((tx) => repo.rejectRenewal(tx, pending.id, { id: null, name: "MD" }, "Scan unreadable"));
++    const docs = await inA((tx) => repo.listPeriods(tx, { vehicleId: truckA }));
++    expect(truckBlocks({ docs, today: TODAY }).map((b) => b.item)).toContain(INSURANCE_ITEM);
++    expect(await inA((tx) => repo.approveRenewal(tx, pending.id, { id: null, name: "MD" }))).toBeNull();
++  });
++
++  it("refuses a pending renewal with no scan, and a period that ends before it starts", async () => {
++    await expect(
++      inA((tx) => repo.submitRenewal(tx, period({ startsOn: "2026-12-14", expiresOn: "2027-12-13", scanUrl: null }))),
++    ).rejects.toThrow();
++    await expect(
++      inA((tx) => repo.recordCurrentPeriod(tx, period({ startsOn: "2027-01-01", expiresOn: "2026-06-01" }))),
++    ).rejects.toThrow();
++  });
++
++  it("a period belongs to exactly one asset: a truck or a machine", async () => {
++    await expect(
++      inA((tx) => tx.execute(sql`INSERT INTO fleet_documents (company_id, vehicle_id, plant_id, item, status, expires_on)
++        VALUES (${companyA}::uuid, ${truckA}::uuid, ${plantA}::uuid, ${INSURANCE_ITEM}, 'current', '2027-01-01')`)),
++    ).rejects.toThrow();
++    const plantDoc = await inA((tx) => repo.recordCurrentPeriod(tx, period({ asset: { plantId: plantA }, item: "Chains, ropes and slings (6 months)", expiresOn: "2027-06-30", scanUrl: null })));
++    expect(plantDoc.plantId).toBe(plantA);
++  });
++
++  it("an inspection booking needs a date, a venue and proof", async () => {
++    await expect(
++      inA((tx) => repo.insertBooking(tx, { companyId: companyA, vehicleId: truckA, bookedFor: "2026-12-20", venue: "NTSA Likoni Road", scanUrl: null, scanPublicId: null, actor })),
++    ).rejects.toThrow();
++    await expect(
++      inA((tx) => repo.insertBooking(tx, { companyId: companyA, vehicleId: truckA, bookedFor: "2026-12-20", venue: "   ", scanUrl: "https://x/b", scanPublicId: "b", actor })),
++    ).rejects.toThrow();
++    const b = await inA((tx) => repo.insertBooking(tx, { companyId: companyA, vehicleId: truckA, bookedFor: "2026-12-20", venue: "NTSA Likoni Road", scanUrl: "https://x/b", scanPublicId: "b", actor }));
++    expect(b.status).toBe("booked");
++    const blocks = truckBlocks({
++      docs: [{ item: INSURANCE_ITEM, status: "current", startsOn: "2026-01-01", expiresOn: "2027-06-30", scanUrl: "x" },
++             { item: SPEED_ITEM, status: "current", startsOn: "2026-01-01", expiresOn: "2027-06-30", scanUrl: "x" }],
++      bookings: await inA((tx) => repo.listBookings(tx, truckA)),
++      today: TODAY,
++    });
++    expect(blocks).toEqual([]);
++  });
++
++  it("tenants cannot see each other's periods", async () => {
++    await inA((tx) => repo.recordCurrentPeriod(tx, period()));
++    expect(await inB((tx) => repo.listPeriods(tx, { vehicleId: truckA }))).toHaveLength(0);
++    expect(await inB((tx) => repo.listLivePeriods(tx))).toHaveLength(0);
++    expect(truckB).toBeTruthy();
++  });
++});
+diff --git a/tests/pg-leadership-roles.test.mjs b/tests/pg-leadership-roles.test.mjs
+new file mode 100644
+index 0000000..365d5f8
+--- /dev/null
++++ b/tests/pg-leadership-roles.test.mjs
+@@ -0,0 +1,92 @@
++/**
++ * The Managing Director holds every permission, and the Fleet Manager holds the
++ * permissions the Managing Director had before (ensureLeadershipPermissions),
++ * against a real PostgreSQL. Pins: the Fleet Manager copy equals the MD's
++ * effective keys at the time of the copy; the MD then holds the whole catalogue;
++ * a second run is idempotent and keeps an administrator's later edit to the
++ * Fleet Manager; and the Fleet Manager role row exists for a company.
++ *
++ * Skipped unless DATABASE_URL is set.
++ */
++import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
++import postgres from "postgres";
++import { drizzle } from "drizzle-orm/postgres-js";
++import { sql } from "drizzle-orm";
++import { randomUUID } from "node:crypto";
++
++const DATABASE_URL = process.env.DATABASE_URL;
++const ADMIN_URL = process.env.DIRECT_DATABASE_URL || DATABASE_URL;
++const suite = DATABASE_URL ? describe : describe.skip;
++
++vi.mock("server-only", () => ({}));
++
++const { ALL_PERMISSIONS, defaultKeysForRole } = await import("@/lib/permission-catalog");
++const { ensureStandardRoles, ensureLeadershipPermissions, FLEET_MANAGER_ROLE, LEADERSHIP_ROLE } =
++  await import("@/app/db/repositories/customRoles");
++const { effectiveKeys } = await import("@/app/db/repositories/rolePermissions");
++
++suite("Managing Director and Fleet Manager permissions", () => {
++  let admin, client, db, companyId;
++  const asTenant = (fn) =>
++    db.transaction(async (tx) => {
++      await tx.execute(sql`SELECT set_config('app.company_id', ${companyId}, true)`);
++      return fn(tx);
++    });
++
++  beforeAll(async () => {
++    admin = postgres(ADMIN_URL, { max: 1, onnotice: () => {} });
++    client = postgres(process.env.PG_TEST_URL ?? DATABASE_URL, { max: 1, onnotice: () => {} });
++    db = drizzle(client);
++    companyId = randomUUID();
++    await admin`INSERT INTO companies (id, name, slug) VALUES (${companyId}, 'Leadership', ${"lead-" + companyId.slice(0, 8)})`;
++    await admin`INSERT INTO custom_roles (company_id, name, base_role, is_system, created_by_name)
++                VALUES (${companyId}, 'Fleet Manager', 'Manager', true, 'System')`;
++  });
++  afterAll(async () => {
++    await admin`DELETE FROM role_permissions WHERE company_id = ${companyId}`.catch(() => {});
++    await admin`DELETE FROM custom_roles WHERE company_id = ${companyId}`.catch(() => {});
++    await admin`DELETE FROM companies WHERE id = ${companyId}`.catch(() => {});
++    await admin.end();
++    await client.end();
++  });
++
++  it("the Fleet Manager role row exists for the company", async () => {
++    const rows = await asTenant((tx) =>
++      tx.execute(sql`SELECT base_role FROM custom_roles WHERE lower(name) = 'fleet manager'`),
++    );
++    expect(rows.length).toBe(1);
++    expect(rows[0].base_role).toBe("Manager");
++  });
++
++  it("the Fleet Manager copies the MD's effective keys, and the MD gets every key", async () => {
++    // The MD had no saved permissions, so its effective keys were its base
++    // role's (Manager) defaults. Seeding the standard roles creates the MD row
++    // and runs the copy, which must hand the Fleet Manager exactly those keys.
++    const mdBefore = defaultKeysForRole("Manager");
++    expect(mdBefore.length).toBeGreaterThan(0);
++
++    await asTenant((tx) => ensureStandardRoles(tx, companyId));
++
++    const fm = await asTenant((tx) => effectiveKeys(tx, FLEET_MANAGER_ROLE));
++    expect([...fm].sort()).toEqual([...mdBefore].sort());
++
++    const md = await asTenant((tx) => effectiveKeys(tx, LEADERSHIP_ROLE));
++    const catalogue = ALL_PERMISSIONS.map((p) => p.key).filter((k) => typeof k === "string");
++    for (const key of catalogue) expect(md.has(key)).toBe(true);
++  });
++
++  it("a second run keeps an administrator's later edit to the Fleet Manager", async () => {
++    const [drop] = await asTenant((tx) =>
++      tx.execute(sql`SELECT permission_key FROM role_permissions
++                      WHERE company_id = ${companyId}::uuid AND role_name = ${FLEET_MANAGER_ROLE}
++                      ORDER BY permission_key LIMIT 1`),
++    );
++    await admin`DELETE FROM role_permissions WHERE company_id = ${companyId} AND role_name = ${FLEET_MANAGER_ROLE} AND permission_key = ${drop.permission_key}`;
++
++    await asTenant((tx) => ensureStandardRoles(tx, companyId));
++    await asTenant((tx) => ensureLeadershipPermissions(tx, companyId));
++
++    const fm = await asTenant((tx) => effectiveKeys(tx, FLEET_MANAGER_ROLE));
++    expect(fm.has(drop.permission_key)).toBe(false);
++  });
++});

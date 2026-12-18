@@ -1,0 +1,56 @@
+{
+ "v": 5,
+ "createdOnFiles": {
+  "v": 1,
+  "at": "2026-12-16T19:02:10Z"
+ },
+ "lists": "css",
+ "format": {
+  "v": 1,
+  "shared": [
+   "project/deck.css"
+  ]
+ },
+ "title": "QaliFleet: Marketing Deck",
+ "cover": "cover",
+ "order": [
+  "cover",
+  "problem",
+  "what",
+  "dashboard",
+  "charts",
+  "scorecard",
+  "rules",
+  "mandatories",
+  "costing",
+  "approvals",
+  "machines",
+  "companies",
+  "contact"
+ ],
+ "sections": {
+  "s1": {
+   "description": "Introduction",
+   "start": "cover"
+  },
+  "s2": {
+   "description": "What it does",
+   "start": "what"
+  },
+  "s3": {
+   "description": "Close",
+   "start": "contact"
+  }
+ },
+ "faces": {
+  "space-grotesk": {
+   "family": "Space Grotesk",
+   "href": "https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&display=swap"
+  },
+  "inter": {
+   "family": "Inter",
+   "href": "https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap"
+  }
+ },
+ "designSystems": []
+}

@@ -1,0 +1,2 @@
+Base commit: 548d7c12c206bdf8775715881274dfec743c60a7
+Branch: HEAD -> feat/fleet-equipment-phase1

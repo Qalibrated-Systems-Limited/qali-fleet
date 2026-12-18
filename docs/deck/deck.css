@@ -1,0 +1,75 @@
+:root {
+  --navy: #14130F;
+  --paper: #EFECE5;
+  --card: #F6F5F0;
+  --ink: #241F1B;
+  --muted: #6E6559;
+  --blue: #14130F;
+  --mustard: #EAAB3A;
+  --on-dark: #F6F4EE;
+}
+section {
+  padding: 128px;
+  box-sizing: border-box;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: 'Inter', Arial, sans-serif;
+  font-size: 32px;
+  line-height: 1.4;
+}
+section.dark { background: var(--navy); color: var(--on-dark); }
+section h1, section h2 {
+  font-family: 'Space Grotesk', Arial, sans-serif;
+  font-weight: 700;
+  font-size: 84px;
+  line-height: 1.05;
+  margin: 0 0 48px 0;
+}
+section.dark h1, section.dark h2 { color: var(--on-dark); }
+.eyebrow {
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: 3px;
+  text-transform: uppercase;
+  color: var(--blue);
+  margin-bottom: 24px;
+}
+section.dark .eyebrow { color: var(--mustard); }
+.lead { font-size: 40px; line-height: 1.35; color: var(--muted); max-width: 1400px; }
+section.dark .lead { color: #D6E4EC; }
+.cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 40px; margin-top: 24px; }
+.cards.four { grid-template-columns: repeat(4, 1fr); }
+.card {
+  background: var(--card);
+  border-left: 8px solid var(--mustard);
+  padding: 40px;
+  border-radius: 8px;
+}
+.card h3 {
+  font-family: 'Space Grotesk', Arial, sans-serif;
+  font-size: 40px;
+  font-weight: 700;
+  margin: 0 0 16px 0;
+}
+.card p { margin: 0; font-size: 28px; color: var(--muted); }
+ul.points { margin: 24px 0 0 0; padding-left: 0; list-style: none; }
+ul.points li { font-size: 36px; margin: 0 0 28px 0; padding-left: 44px; position: relative; }
+ul.points li::before {
+  content: '';
+  position: absolute;
+  left: 0; top: 16px;
+  width: 16px; height: 16px;
+  background: var(--mustard);
+  border-radius: 50%;
+}
+.foot {
+  position: absolute;
+  left: 128px; right: 128px; bottom: 64px;
+  font-size: 24px;
+  color: var(--muted);
+}
+section.dark .foot { color: #B7CAD6; }
+.brand { font-family: 'Space Grotesk', Arial, sans-serif; font-weight: 700; font-size: 36px; }
+.brand span { color: var(--mustard); }
+.powered { position: absolute; right: 128px; bottom: 64px; margin: 0 !important; display: flex; align-items: center; gap: 14px; font-size: 22px; color: #B7CAD6; }
+.powered img { height: 56px; background: #fff; border-radius: 10px; padding: 8px 14px; box-sizing: content-box; }
