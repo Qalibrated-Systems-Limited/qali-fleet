@@ -142,12 +142,18 @@ class ValidationError implements Exception {
 }
 
 class FleetData {
-  FleetData(this.s, {DateTime Function()? clock})
-    : _clock = clock ?? DateTime.now;
+  FleetData(this.s, {DateTime Function()? clock, String Function()? ids})
+    : _clock = clock ?? DateTime.now,
+      // ignore: prefer_initializing_formals
+      _ids = ids;
 
   /// The whole record set, as in the prototype's `S`.
   final Json s;
   final DateTime Function() _clock;
+
+  /// Where new record ids come from. Replaying an event uses ids made from
+  /// the event's own id, so every phone gives a record the same id.
+  final String Function()? _ids;
 
   DateTime get now => _clock();
 
@@ -223,7 +229,8 @@ class FleetData {
 
   static String fmt(num value) => _fmt.format(value);
 
-  String newId() => now.microsecondsSinceEpoch.toRadixString(36);
+  String newId() =>
+      _ids?.call() ?? now.microsecondsSinceEpoch.toRadixString(36);
 
   // ── vehicles ───────────────────────────────────────────────────────────────
 
@@ -321,32 +328,45 @@ class FleetData {
 
   Vehicle? myVehicle(String driver) {
     final t = list('trucks').where((x) => x['driver'] == driver).firstOrNull;
-    if (t != null) {
-      final id = '${t['id']}';
-      return Vehicle(
-        kind: VehicleKind.truck,
-        id: id,
-        name: '$id · ${t['reg']}',
-        meter: lastTruckOdo(id),
-        capacity: t['capacity'] == null || t['capacity'] == ''
-            ? null
-            : n(t['capacity']),
-      );
-    }
+    if (t != null) return _truckVehicle(t);
     final e = list('equipment')
         .where((x) => x['operator'] == driver)
         .firstOrNull;
-    if (e != null) {
-      final id = '${e['id']}';
-      final make = str(e, 'make');
-      return Vehicle(
-        kind: VehicleKind.equipment,
-        id: id,
-        name: '$id · ${e['type']}${make == null ? '' : ' $make'}',
-        meter: equipMeter(id),
-      );
-    }
+    if (e != null) return _equipmentVehicle(e);
     return null;
+  }
+
+  /// A truck or machine by its id, whoever drives it.
+  Vehicle? vehicleById(String? id) {
+    final t = truckBy(id);
+    if (t != null) return _truckVehicle(t);
+    final e = equipOf(id);
+    if (e != null) return _equipmentVehicle(e);
+    return null;
+  }
+
+  Vehicle _truckVehicle(Json t) {
+    final id = '${t['id']}';
+    return Vehicle(
+      kind: VehicleKind.truck,
+      id: id,
+      name: '$id · ${t['reg']}',
+      meter: lastTruckOdo(id),
+      capacity: t['capacity'] == null || t['capacity'] == ''
+          ? null
+          : n(t['capacity']),
+    );
+  }
+
+  Vehicle _equipmentVehicle(Json e) {
+    final id = '${e['id']}';
+    final make = str(e, 'make');
+    return Vehicle(
+      kind: VehicleKind.equipment,
+      id: id,
+      name: '$id · ${e['type']}${make == null ? '' : ' $make'}',
+      meter: equipMeter(id),
+    );
   }
 
   // ── documents and blocking ─────────────────────────────────────────────────

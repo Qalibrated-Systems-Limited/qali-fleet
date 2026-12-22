@@ -29,7 +29,11 @@ String? authRedirect(AuthState auth, String location, {FleetUser? fleetUser}) {
     case AuthStarting():
       return location == '/splash' ? null : '/splash';
     case SignedIn():
-      return location.startsWith('/home') ? null : '/home';
+      // Signed in to QaliSuite: the company's fleet records.
+      if (fleetUser is OfficeUser) {
+        return location.startsWith('/fleet/office') ? null : '/fleet/office';
+      }
+      return location.startsWith('/fleet/driver') ? null : '/fleet/driver';
     case SignedOut(:final device):
       if (device?.kind == DeviceKind.shared) {
         return location.startsWith('/drivers') ? null : '/drivers';
@@ -55,9 +59,11 @@ String? authRedirect(AuthState auth, String location, {FleetUser? fleetUser}) {
 
 final routerProvider = Provider<GoRouter>((ref) {
   final auth = ValueNotifier<AuthState>(ref.read(authControllerProvider));
-  final fleetUser = ValueNotifier<FleetUser?>(ref.read(fleetUserProvider));
+  final fleetUser = ValueNotifier<FleetUser?>(
+    ref.read(activeFleetUserProvider),
+  );
   ref.listen(authControllerProvider, (_, next) => auth.value = next);
-  ref.listen(fleetUserProvider, (_, next) => fleetUser.value = next);
+  ref.listen(activeFleetUserProvider, (_, next) => fleetUser.value = next);
   ref.onDispose(auth.dispose);
   ref.onDispose(fleetUser.dispose);
 

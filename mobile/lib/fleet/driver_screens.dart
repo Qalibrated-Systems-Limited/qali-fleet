@@ -6,17 +6,18 @@ import 'package:material_ui/material_ui.dart';
 
 import 'fleet_data.dart';
 import 'fleet_store.dart';
+import 'sync_banner.dart';
 import 'ui.dart';
 
 /// The driver portal, as in the prototype: start-of-day report first, then
 /// the home page of big buttons, the forms, and "My entries".
 
 String? _driverName(WidgetRef ref) {
-  final u = ref.watch(fleetUserProvider);
+  final u = ref.watch(activeFleetUserProvider);
   return u is DriverUser ? u.name : null;
 }
 
-void _signOut(WidgetRef ref) => ref.read(fleetUserProvider.notifier).signOut();
+void _signOut(WidgetRef ref) => signOutOfFleet(ref);
 
 Widget _tabs(BuildContext context, String current) => PortalTabs(
   current: current,
@@ -47,8 +48,14 @@ class _WithFleet extends ConsumerWidget {
   }
 }
 
-Future<void> _save(WidgetRef ref, void Function(FleetData d) change) =>
-    ref.read(fleetProvider.notifier).change(change);
+/// Records what the driver did; the store applies it and, when signed in to
+/// QaliSuite, sends it to the office.
+Future<void> _record(WidgetRef ref, String kind, Json payload) =>
+    ref.read(fleetProvider.notifier).record(kind, payload);
+
+/// A driver entry, as the prototype's driverSave.
+Future<void> _entry(WidgetRef ref, String type, Vehicle? v, Json data) =>
+    _record(ref, 'entry', {'type': type, 'vehicle': v?.id ?? '', 'data': data});
 
 // ── home ─────────────────────────────────────────────────────────────────────
 
@@ -88,7 +95,7 @@ class _DriverHomeScreenState extends ConsumerState<DriverHomeScreen> {
           title: 'QaliFleet Driver',
           onSignOut: () => _signOut(ref),
           tabs: _tabs(context, 'home'),
-          children: _home(context, d, driver),
+          children: [const SyncBanner(), ..._home(context, d, driver)],
         );
       },
     );
@@ -273,7 +280,7 @@ class _DriverHomeScreenState extends ConsumerState<DriverHomeScreen> {
         BigButton(
           icon: '🛑',
           label: 'Stop driving or take a break',
-          onTap: () => _save(ref, (d) => d.stopDriving(driver)),
+          onTap: () => _record(ref, 'drive_stop', {}),
         ),
         notice,
       ];
@@ -292,7 +299,7 @@ class _DriverHomeScreenState extends ConsumerState<DriverHomeScreen> {
       BigButton(
         icon: '▶️',
         label: 'Start driving',
-        onTap: () => _save(ref, (d) => d.startDriving(driver)),
+        onTap: () => _record(ref, 'drive_start', {}),
       ),
       notice,
     ];
@@ -396,7 +403,7 @@ class _ReportState extends ConsumerState<StartOfDayReportScreen> {
         'docsOnBoard': _docs,
         'blocks': d.blockedFor(v.id).map((b) => b.text).toList(),
       };
-      await _save(ref, (d) => d.driverSave('check', widget.driver, v, data));
+      await _entry(ref, 'check', v, data);
       if (mounted) toast(context, 'Report sent');
     } on ValidationError catch (e) {
       setState(() => _error = e.message);
@@ -443,6 +450,7 @@ class _ReportState extends ConsumerState<StartOfDayReportScreen> {
         controller: _scroll,
         padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
         children: [
+          const SyncBanner(),
           const H2('Start-of-day report'),
           Muted(
             '${widget.driver.split(' ').first}, send this once a day, before your first entry.',
@@ -750,10 +758,7 @@ class _EntryFormState extends ConsumerState<_EntryForm> {
     }
     setState(() => _busy = true);
     final data = _data()..['photo'] = _photo;
-    await _save(
-      ref,
-      (d) => d.driverSave(widget.kind, widget.driver, widget.vehicle, data),
-    );
+    await _entry(ref, widget.kind, widget.vehicle, data);
     if (!mounted) return;
     toast(context, 'Saved');
     context.go('/fleet/driver');
@@ -1252,7 +1257,7 @@ class _RenewFormState extends ConsumerState<RenewFormScreen> {
           'fileName': _scan!.split('/').last,
           'fileData': _scan,
         };
-        await _save(ref, (d) => d.driverSave('renewal', driver, v, data));
+        await _entry(ref, 'renewal', v, data);
         if (!context.mounted) return;
         toast(context, 'Renewal sent for approval');
         context.go('/fleet/driver');
@@ -1337,7 +1342,7 @@ class _BookState extends ConsumerState<BookInspectionScreen> {
           'fileName': _proof!.split('/').last,
           'fileData': _proof,
         };
-        await _save(ref, (d) => d.driverSave('booking', driver, v, data));
+        await _entry(ref, 'booking', v, data);
         if (!context.mounted) return;
         toast(context, 'Booking sent');
         context.go('/fleet/driver');
@@ -1484,10 +1489,7 @@ class _CashState extends ConsumerState<CashScreen> {
             });
           }
           final v = d.myVehicle(driver);
-          await _save(
-            ref,
-            (d) => d.driverSave('cash', driver, v, {'items': items}),
-          );
+          await _entry(ref, 'cash', v, {'items': items});
           if (!context.mounted) return;
           toast(context, 'Cash declared');
           context.go('/fleet/driver');

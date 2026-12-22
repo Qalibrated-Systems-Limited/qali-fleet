@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'fleet_data.dart';
 import 'fleet_store.dart';
+import 'sync_banner.dart';
 import 'ui.dart';
 
 /// What an approver does on the phone: renewals to approve, cash to confirm,
@@ -42,11 +43,11 @@ class OfficeScreen extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final user = ref.watch(fleetUserProvider);
+    final user = ref.watch(activeFleetUserProvider);
     final fleet = ref.watch(fleetProvider);
     if (user is! OfficeUser) return const Scaffold(backgroundColor: Fx.bg);
-    Future<void> save(void Function(FleetData d) change) =>
-        ref.read(fleetProvider.notifier).change(change);
+    Future<void> record(String kind, Json payload) =>
+        ref.read(fleetProvider.notifier).record(kind, payload);
 
     return fleet.when(
       loading: () => const Scaffold(
@@ -62,8 +63,9 @@ class OfficeScreen extends ConsumerWidget {
         final problems = d.openProblems();
         return PortalScaffold(
           title: 'QaliFleet Office',
-          onSignOut: () => ref.read(fleetUserProvider.notifier).signOut(),
+          onSignOut: () => signOutOfFleet(ref),
           children: [
+            const SyncBanner(),
             H2('Hello ${user.name.split(' ').first}'),
             Muted(user.role),
 
@@ -108,12 +110,9 @@ class OfficeScreen extends ConsumerWidget {
                             child: MainButton(
                               'Approve',
                               onPressed: () async {
-                                await save(
-                                  (d) => d.approveRenewal(
-                                    '${r['id']}',
-                                    user.record,
-                                  ),
-                                );
+                                await record('renewal_approve', {
+                                  'id': '${r['id']}',
+                                });
                                 if (context.mounted) {
                                   toast(context, 'Renewal approved');
                                 }
@@ -131,13 +130,10 @@ class OfficeScreen extends ConsumerWidget {
                                   'Why is this renewal rejected?',
                                 );
                                 if (why == null) return;
-                                await save(
-                                  (d) => d.rejectRenewal(
-                                    '${r['id']}',
-                                    user.record,
-                                    why,
-                                  ),
-                                );
+                                await record('renewal_reject', {
+                                  'id': '${r['id']}',
+                                  'reason': why,
+                                });
                               },
                             ),
                           ),
@@ -187,12 +183,9 @@ class OfficeScreen extends ConsumerWidget {
                                 child: MainButton(
                                   'Confirm',
                                   onPressed: () async {
-                                    await save(
-                                      (d) => d.confirmCash(
-                                        '${e['id']}',
-                                        user.record,
-                                      ),
-                                    );
+                                    await record('cash_confirm', {
+                                      'id': '${e['id']}',
+                                    });
                                     if (context.mounted) {
                                       toast(context, 'Payment confirmed');
                                     }
@@ -210,13 +203,10 @@ class OfficeScreen extends ConsumerWidget {
                                       'Why is this payment rejected?',
                                     );
                                     if (why == null) return;
-                                    await save(
-                                      (d) => d.rejectCash(
-                                        '${e['id']}',
-                                        user.record,
-                                        why,
-                                      ),
-                                    );
+                                    await record('cash_reject', {
+                                      'id': '${e['id']}',
+                                      'reason': why,
+                                    });
                                   },
                                 ),
                               ),

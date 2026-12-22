@@ -80,7 +80,16 @@ void main() {
       device: null,
       sessionExpiresAt: DateTime(2030),
     );
-    expect(authRedirect(s, '/drivers/pin'), '/home');
-    expect(authRedirect(s, '/home'), isNull);
+    expect(authRedirect(s, '/drivers/pin'), '/fleet/driver');
+    expect(authRedirect(s, '/fleet/driver/form/trip'), isNull);
+    const office = OfficeUser({
+      'name': 'Jane Wanjiru',
+      'role': 'Fleet manager',
+    });
+    expect(
+      authRedirect(s, '/fleet/driver', fleetUser: office),
+      '/fleet/office',
+    );
+    expect(authRedirect(s, '/fleet/office', fleetUser: office), isNull);
   });
 }
