@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:qalifleet/app/router.dart';
 import 'package:qalifleet/core/auth/auth_state.dart';
 import 'package:qalifleet/core/auth/models.dart';
+import 'package:qalifleet/fleet/fleet_store.dart';
 
 const _company = Company(id: 'c', name: 'QSL');
 
@@ -19,12 +20,43 @@ void main() {
     expect(authRedirect(const AuthStarting(), '/splash'), isNull);
   });
 
-  test('a new phone can choose how to set up', () {
+  test('a new phone starts on the office-or-driver screen', () {
     const s = SignedOut();
-    expect(authRedirect(s, '/splash'), '/welcome');
+    expect(authRedirect(s, '/splash'), '/start');
+    expect(authRedirect(s, '/welcome'), isNull);
     expect(authRedirect(s, '/enrol'), isNull);
     expect(authRedirect(s, '/password'), isNull);
-    expect(authRedirect(s, '/drivers'), '/welcome');
+    expect(authRedirect(s, '/fleet/sign-in/pin'), isNull);
+    expect(authRedirect(s, '/drivers'), '/start');
+    expect(authRedirect(s, '/fleet/driver'), '/start');
+    expect(authRedirect(s, '/fleet/office'), '/start');
+  });
+
+  test('a driver signed in on the phone stays in the driver portal', () {
+    const s = SignedOut();
+    const driver = DriverUser('John Banda');
+    expect(authRedirect(s, '/start', fleetUser: driver), '/fleet/driver');
+    expect(
+      authRedirect(s, '/fleet/driver/form/trip', fleetUser: driver),
+      isNull,
+    );
+    expect(
+      authRedirect(s, '/fleet/office', fleetUser: driver),
+      '/fleet/driver',
+    );
+  });
+
+  test('an office user signed in on the phone stays on the office screen', () {
+    const s = SignedOut();
+    const office = OfficeUser({
+      'name': 'Fleet manager',
+      'role': 'Fleet manager',
+    });
+    expect(authRedirect(s, '/start', fleetUser: office), '/fleet/office');
+    expect(
+      authRedirect(s, '/fleet/driver', fleetUser: office),
+      '/fleet/office',
+    );
   });
 
   test('a shared phone stays on the driver list and PIN', () {

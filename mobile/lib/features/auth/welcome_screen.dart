@@ -17,7 +17,8 @@ class WelcomeScreen extends ConsumerWidget {
     final notice = auth is SignedOut ? auth.notice : null;
     return SignInFrame(
       title: 'Set up this phone',
-      subtitle: 'Fleet and plant compliance for Qalibrated Systems.',
+      subtitle: 'Connect this phone to the QaliSuite server.',
+      onBack: () => context.go('/start'),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
