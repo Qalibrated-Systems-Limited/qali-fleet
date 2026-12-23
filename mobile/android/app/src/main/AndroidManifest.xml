@@ -1,9 +1,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- Talks to the qali-suite API. -->
+    <!-- Talks to the QaliFleet server. -->
     <uses-permission android:name="android.permission.INTERNET"/>
     <application
         android:label="QaliFleet"
         android:allowBackup="false"
+        android:usesCleartextTraffic="${allowHttp}"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
         <activity

@@ -6,6 +6,7 @@ import '../../app/theme.dart';
 import '../../core/auth/auth_controller.dart';
 import '../../core/auth/auth_state.dart';
 import '../../core/widgets/common.dart';
+import 'server_address_card.dart';
 
 /// First launch: is this a company phone or the person's own?
 class WelcomeScreen extends ConsumerWidget {
@@ -17,12 +18,14 @@ class WelcomeScreen extends ConsumerWidget {
     final notice = auth is SignedOut ? auth.notice : null;
     return SignInFrame(
       title: 'Set up this phone',
-      subtitle: 'Connect this phone to the QaliSuite server.',
+      subtitle: 'Connect this phone to your company\'s QaliFleet server.',
       onBack: () => context.go('/start'),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           if (notice != null) MessageBox(notice, isError: false),
+          const ServerAddressCard(),
+          const SizedBox(height: 16),
           _Choice(
             icon: Icons.local_shipping_outlined,
             title: 'Company phone',
@@ -35,7 +38,7 @@ class WelcomeScreen extends ConsumerWidget {
           _Choice(
             icon: Icons.person_outline,
             title: 'My own phone',
-            body: 'For office staff and managers. Sign in with your QaliSuite email and password.',
+            body: 'For office staff and managers. Sign in with your QaliFleet email and password.',
             onTap: () => context.go('/password'),
           ),
         ],

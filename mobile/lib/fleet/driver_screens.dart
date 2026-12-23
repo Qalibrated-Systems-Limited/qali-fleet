@@ -49,7 +49,7 @@ class _WithFleet extends ConsumerWidget {
 }
 
 /// Records what the driver did; the store applies it and, when signed in to
-/// QaliSuite, sends it to the office.
+/// the QaliFleet server, sends it to the office.
 Future<void> _record(WidgetRef ref, String kind, Json payload) =>
     ref.read(fleetProvider.notifier).record(kind, payload);
 

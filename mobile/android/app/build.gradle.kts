@@ -37,6 +37,8 @@ android {
         // flag during build.
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        // https only by default; debug builds and a local test APK allow plain http.
+        manifestPlaceholders["allowHttp"] = "false"
     }
 
     signingConfigs {
@@ -51,8 +53,16 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Reaches a dev server over plain http (the emulator's 10.0.2.2, a computer on the Wi-Fi).
+            manifestPlaceholders["allowHttp"] = "true"
+        }
         release {
             signingConfig = signingConfigs.getByName(if (hasReleaseKey) "release" else "debug")
+            // https only, unless built for a test server on the local network:
+            //   flutter build apk --release -Pqalifleet.allowHttp=true ...
+            manifestPlaceholders["allowHttp"] =
+                if (project.findProperty("qalifleet.allowHttp") == "true") "true" else "false"
         }
     }
 }

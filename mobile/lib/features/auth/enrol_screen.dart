@@ -53,7 +53,7 @@ class _EnrolScreenState extends ConsumerState<EnrolScreen> {
     return SignInFrame(
       title: 'Register company phone',
       subtitle:
-          'The office registers this phone in QaliSuite and gives you a code. '
+          'The office registers this phone on the QaliFleet office pages and gives you a code. '
           'It works once, within 24 hours.',
       onBack: () => context.go('/welcome'),
       child: Column(

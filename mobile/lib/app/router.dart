@@ -29,7 +29,7 @@ String? authRedirect(AuthState auth, String location, {FleetUser? fleetUser}) {
     case AuthStarting():
       return location == '/splash' ? null : '/splash';
     case SignedIn():
-      // Signed in to QaliSuite: the company's fleet records.
+      // Signed in to the QaliFleet server: the company's fleet records.
       if (fleetUser is OfficeUser) {
         return location.startsWith('/fleet/office') ? null : '/fleet/office';
       }

@@ -54,7 +54,7 @@ class _PasswordScreenState extends ConsumerState<PasswordScreen> {
     final notice = auth is SignedOut ? auth.notice : null;
     return SignInFrame(
       title: 'Sign in',
-      subtitle: registered ? 'Use your QaliSuite email and password.' : 'Use your QaliSuite email and password. This phone will be registered to you.',
+      subtitle: registered ? 'Use your QaliFleet email and password.' : 'Use your QaliFleet email and password. This phone will be registered to you.',
       onBack: registered ? null : () => context.go('/welcome'),
       child: Form(
         key: _form,

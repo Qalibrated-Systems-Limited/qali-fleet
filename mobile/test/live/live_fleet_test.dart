@@ -1,12 +1,14 @@
-// Runs the app's fleet sync against a real qali-suite server: a driver's
-// phone and an office phone share records through it. Skipped unless
-// QALI_LIVE_URL and the two codes are set. In qali-suite:
+// Runs the app's fleet sync against a real QaliFleet server (`server/`): a
+// driver's phone and an office phone share records through it. Skipped unless
+// QALI_LIVE_URL and the two codes are set. On the office pages:
 //
-//   npm run mobile:fleet-setup -- --company "<co>" --driver T-01=<driver email>
-//   npm run mobile:dev-phone -- --company "<co>" --pin-for <driver email> --pin 4821
-//   npm run mobile:dev-phone -- --company "<co>" --pin-for <approver email> --pin 4822
+//   Fleet setup: a truck driven by QALI_LIVE_DRIVER (PIN 4821), with a
+//     "Third-party insurance (DMVIC)" document;
+//   Phones & PINs: PIN 4822 for QALI_LIVE_OFFICE, someone who approves
+//     renewals (Admin, Fleet Manager, Operations Manager, Managing Director);
+//     and two company phones, for the two codes.
 //
-//   QALI_LIVE_URL=http://localhost:3000 QALI_LIVE_DRIVER_CODE=... QALI_LIVE_OFFICE_CODE=... \
+//   QALI_LIVE_URL=http://localhost:3100 QALI_LIVE_DRIVER_CODE=... QALI_LIVE_OFFICE_CODE=... \
 //   QALI_LIVE_DRIVER=<driver name> QALI_LIVE_OFFICE=<approver name> flutter test test/live/live_fleet_test.dart
 import 'dart:io';
 

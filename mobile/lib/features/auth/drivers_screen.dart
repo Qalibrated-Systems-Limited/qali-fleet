@@ -119,7 +119,7 @@ class _DriversScreenState extends ConsumerState<DriversScreen> {
     if (drivers.isEmpty) {
       return const [
         MessageBox(
-          'No drivers have a PIN yet. Ask the office to set PINs in QaliSuite.',
+          'No drivers have a PIN yet. Ask the office to set PINs on Phones & PINs.',
           isError: false,
         ),
       ];

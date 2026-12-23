@@ -46,7 +46,7 @@ class SyncBanner extends ConsumerWidget {
     if (s.noSetup && s.problem == null) {
       lines.add(
         const ErrBox(
-          "Your company's trucks and machines are not set up in QaliSuite yet. "
+          "Your company's trucks and machines are not set up on the QaliFleet server yet. "
           'Ask the office to load the fleet setup.',
         ),
       );

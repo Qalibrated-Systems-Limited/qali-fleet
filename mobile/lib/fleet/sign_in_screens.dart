@@ -68,7 +68,7 @@ class StartScreen extends ConsumerWidget {
             TextButton(
               onPressed: () => context.go('/welcome'),
               child: const Text(
-                'Connect this phone to the QaliSuite server',
+                'Connect this phone to the QaliFleet server',
                 style: TextStyle(color: Fx.brand),
               ),
             ),

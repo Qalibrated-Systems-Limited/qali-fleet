@@ -1,8 +1,10 @@
-// Runs the app's API client against a real qali-suite server. Skipped unless
-// QALI_LIVE_URL is set. Needs a fresh code from `npm run mobile:dev-phone`
-// (in qali-suite), with a PIN set for the person signing in:
+// Runs the app's API client against a real QaliFleet server (`server/`).
+// Skipped unless QALI_LIVE_URL is set. On the office pages: register a
+// company phone (Phones & PINs) for QALI_LIVE_CODE, and give a PIN to the
+// person who comes FIRST on that phone's list (QALI_LIVE_PIN). The email and
+// password are an office person's:
 //
-//   QALI_LIVE_URL=http://localhost:3000 QALI_LIVE_CODE=VAMTM-6NA7T \
+//   QALI_LIVE_URL=http://localhost:3100 QALI_LIVE_CODE=VAMTM-6NA7T \
 //   QALI_LIVE_PIN=4821 QALI_LIVE_EMAIL=you@example.test QALI_LIVE_PASSWORD=... \
 //   flutter test test/live
 import 'dart:io';
@@ -22,7 +24,7 @@ void main() {
     appVersion: '0.0.0+0',
   );
 
-  group('live qali-suite', () {
+  group('live QaliFleet server', () {
     late DioAuthApi api;
     setUpAll(() {
       api = DioAuthApi(

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/config.dart';
+import '../../app/server_address.dart';
 import '../api/api_exception.dart';
 import '../device/device_details.dart';
 import 'auth_api.dart';
@@ -11,8 +12,10 @@ import 'enrolment_code.dart';
 import 'models.dart';
 import 'session_store.dart';
 
+/// The build's settings, with the server this phone was pointed at.
 final appConfigProvider = Provider<AppConfig>(
-  (ref) => AppConfig.fromEnvironment(),
+  (ref) =>
+      AppConfig.fromEnvironment().withBaseUrl(ref.watch(serverAddressProvider)),
 );
 
 final authApiProvider = Provider<AuthApi>(

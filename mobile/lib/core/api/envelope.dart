@@ -1,6 +1,6 @@
 import 'api_exception.dart';
 
-/// Reads the qali-suite response envelope:
+/// Reads the QaliFleet server response envelope:
 ///
 ///     { "success": true,  "data": {...}, "meta": {...} }
 ///     { "success": false, "error": { "code": "...", "message": "..." }, "meta": {...} }

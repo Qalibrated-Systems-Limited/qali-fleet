@@ -71,7 +71,7 @@ class MemoryFleetFile implements FleetFile {
 /// The file for the records kept on the phone only (no server).
 final fleetFileProvider = Provider<FleetFile>((ref) => AppFleetFile());
 
-/// The file for a company's records synced with QaliSuite.
+/// The file for a company's records synced with the QaliFleet server.
 final fleetSyncFileProvider = Provider<FleetFile Function(String companyId)>(
   (ref) =>
       (companyId) => AppFleetFile('fleet_sync_$companyId'),
@@ -97,7 +97,7 @@ final fleetSyncIntervalProvider = Provider<Duration>(
   (ref) => const Duration(seconds: 45),
 );
 
-/// Which records the app shows: the company's (signed in to QaliSuite) or
+/// Which records the app shows: the company's (signed in to the server) or
 /// the phone's own sample records (null).
 final fleetModeProvider = Provider<String?>((ref) {
   final a = ref.watch(authControllerProvider);
@@ -116,7 +116,7 @@ class FleetSyncStatus {
     this.refused = const [],
   });
 
-  /// Signed in to QaliSuite; false for the phone's own records.
+  /// Signed in to the server; false for the phone's own records.
   final bool server;
 
   /// This person's events not yet stored on the server.
@@ -185,7 +185,7 @@ final fleetProvider = AsyncNotifierProvider<FleetStore, FleetData>(
 
 /// The fleet records, and the one way to change them: [record] an event.
 ///
-/// Without a QaliSuite session the records are the phone's own, started
+/// Without a server session the records are the phone's own, started
 /// from the sample data. With one, they are the company's: its setup and
 /// event log from the server, cached on the phone so it works without
 /// signal, plus this person's events not sent yet (the outbox), sent as soon
@@ -512,10 +512,10 @@ class FleetUserController extends Notifier<FleetUser?> {
   void signOut() => state = null;
 }
 
-/// Who the fleet pages are for. Signed in to QaliSuite: the person is a
+/// Who the fleet pages are for. Signed in to the server: the person is a
 /// driver when the company's setup names them as a vehicle's driver or a
 /// machine's operator, otherwise office when the server lets them decide
-/// renewals or cash. Without QaliSuite: whoever signed in on the start screen.
+/// renewals or cash. Without the server: whoever signed in on the start screen.
 final activeFleetUserProvider = Provider<FleetUser?>(
   (ref) => fleetUserFor(
     ref.watch(authControllerProvider),

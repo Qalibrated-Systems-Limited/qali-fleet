@@ -1,4 +1,4 @@
-/// Shapes from `openapi/mobile-v1.json` (qali-suite `lib/mobile/contract.ts`).
+/// Shapes from `openapi/mobile-v1.json` (`server/lib/mobile/contract.ts`).
 ///
 /// Written by hand while the API is small. When it grows, generate these and
 /// the client from the OpenAPI file instead (see STACK.md).

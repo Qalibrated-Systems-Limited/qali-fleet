@@ -16,12 +16,12 @@ import 'package:qalifleet/fleet/fleet_data.dart';
 import 'package:qalifleet/fleet/fleet_events.dart';
 import 'package:qalifleet/fleet/fleet_store.dart';
 
-/// The company's fleet records shared through QaliSuite: a fake server with
+/// The company's fleet records shared through the QaliFleet server: a fake server with
 /// an event log, and phones (provider containers) that send and replay it.
 
 const _company = Company(id: 'co-1', name: 'Qalibrated Systems');
 
-/// What QaliSuite keeps: the setup and the ordered log.
+/// What the server keeps: the setup and the ordered log.
 class FakeServer {
   FakeServer(this.setup);
   Json setup;
@@ -121,7 +121,7 @@ void main() {
     now = DateTime(2026, 12, 22, 7, 30);
   });
 
-  /// A phone signed in to QaliSuite as [name]. Its cache survives between
+  /// A phone signed in to the server as [name]. Its cache survives between
   /// phones made with the same [files].
   ProviderContainer phone(String name, {Map<String, MemoryFleetFile>? files}) {
     final cache = files ?? <String, MemoryFleetFile>{};
@@ -382,7 +382,7 @@ void main() {
   }
 
   testWidgets(
-    'a QaliSuite driver opens on their report, connected to the office',
+    'a server driver opens on their report, connected to the office',
     (tester) async {
       await openApp(tester, 'John Banda');
       expect(find.byType(DriverHomeScreen), findsOneWidget);
@@ -391,7 +391,7 @@ void main() {
     },
   );
 
-  testWidgets('a QaliSuite approver opens on the office page', (tester) async {
+  testWidgets('a server approver opens on the office page', (tester) async {
     server.rights['Grace Wanjiru'] = const FleetRights(approveRenewals: true);
     await openApp(tester, 'Grace Wanjiru');
     expect(find.byType(OfficeScreen), findsOneWidget);
@@ -406,6 +406,9 @@ void main() {
       ..setup = {}
       ..setupVersion = 0;
     await openApp(tester, 'John Banda');
-    expect(find.textContaining('not set up in QaliSuite yet'), findsOneWidget);
+    expect(
+      find.textContaining('not set up on the QaliFleet server yet'),
+      findsOneWidget,
+    );
   });
 }
