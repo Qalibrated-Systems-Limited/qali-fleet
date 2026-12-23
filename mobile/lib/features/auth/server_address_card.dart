@@ -88,8 +88,7 @@ class _ServerAddressDialogState extends ConsumerState<ServerAddressDialog> {
     final address = normaliseServerAddress(typed);
     if (address == null) {
       setState(
-        () => _error =
-            'Write the address the office gave you, e.g. fleet.example.com.',
+        () => _error = 'Write the address the office gave you, e.g. qalifleet.qalibrated.com.',
       );
       return;
     }
@@ -140,7 +139,7 @@ class _ServerAddressDialogState extends ConsumerState<ServerAddressDialog> {
               enabled: !_busy,
               decoration: const InputDecoration(
                 labelText: 'Server address',
-                hintText: 'fleet.example.com',
+                hintText: 'qalifleet.qalibrated.com',
               ),
               onSubmitted: _busy ? null : _save,
             ),

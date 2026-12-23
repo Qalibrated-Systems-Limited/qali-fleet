@@ -81,8 +81,8 @@ flutter build apk --release --dart-define-from-file=config/prod.json
 
 The file is `build/app/outputs/flutter-apk/app-release.apk`. Send it to a
 phone and open it (the phone must allow installing from that source).
-`config/prod.json` points at `https://qalisuite.com`, which needs the
-`feat/mobile-sign-in` work deployed first.
+`config/prod.json` points at `https://qalifleet.qalibrated.com`, the QaliFleet
+server (`../server/deploy/README.md`).
 
 GitHub Actions builds the same APK on every push that touches `mobile/`
 (workflow *Mobile app*, artifact `qalifleet-apk`).

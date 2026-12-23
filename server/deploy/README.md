@@ -13,7 +13,7 @@ cp deploy/compose.env.example .env.compose
 
 Fill in `.env.compose`. Make each secret with
 `openssl rand -base64 36 | tr -d '/+='`. Keep the file private (`chmod 600`).
-`PUBLIC_URL` is the address people use, e.g. `https://fleet.example.com`.
+`PUBLIC_URL` is the address people use: `https://qalifleet.qalibrated.com`.
 
 ```bash
 docker compose --env-file .env.compose up -d --build
@@ -33,11 +33,17 @@ It prints a one-time password. Sign in at `PUBLIC_URL/login` and choose your own
 ## 3. HTTPS
 
 Phones send passwords and PINs, so in production put the server behind HTTPS.
-With Caddy on the same machine (it gets the certificate itself), point a DNS
-name at the machine and add to the Caddyfile:
+With Caddy on the same machine (it gets the certificate itself):
+
+1. At the DNS provider for `qalibrated.com`, add an **A record**: name
+   `qalifleet`, value the server's public IP address. Check it with
+   `dig +short qalifleet.qalibrated.com`.
+2. Open ports 80 and 443 on the server's firewall (Caddy needs 80 to get
+   the certificate).
+3. Add to the Caddyfile and reload Caddy (`sudo systemctl reload caddy`):
 
 ```
-fleet.example.com {
+qalifleet.qalibrated.com {
     reverse_proxy 127.0.0.1:3100
 }
 ```
@@ -51,9 +57,41 @@ To try it from phones on the same Wi-Fi without HTTPS, set
 ## 4. Point the app at it
 
 On a new phone: first screen → QaliFleet server → Change → the address. The app
-checks the address is a QaliFleet server before keeping it. To build the app
-with the address as its default, set `API_BASE_URL` in `mobile/config/prod.json`
-and build the APK (`mobile/README.md`).
+checks the address is a QaliFleet server before keeping it. The production
+APK (`mobile/config/prod.json`) already uses `https://qalifleet.qalibrated.com`.
+
+## On the QaliSuite VPS
+
+QaliFleet can share the machine that runs QaliSuite. They stay apart:
+QaliSuite listens on port 3000 with its PostgreSQL on the host, QaliFleet on
+127.0.0.1:3100 with its own PostgreSQL inside Docker (no port opened), and
+the same Caddy serves both names.
+
+1. DNS: an A record `qalifleet` in `qalibrated.com` → the VPS's IP.
+2. Docker, if `docker compose version` fails:
+   `curl -fsSL https://get.docker.com | sudo sh`.
+3. Steps 1 and 2 above, in a checkout outside QaliSuite's folder, e.g.
+   `/opt/qalifleet`, with `PUBLIC_URL=https://qalifleet.qalibrated.com` and
+   `BIND_ADDRESS=127.0.0.1`.
+4. **Add** a block to the Caddyfile (do not replace QaliSuite's), then check
+   and reload Caddy:
+
+```bash
+sudo tee -a /etc/caddy/Caddyfile <<'EOF'
+
+qalifleet.qalibrated.com {
+    encode zstd gzip
+    reverse_proxy 127.0.0.1:3100
+}
+EOF
+```
+
+```bash
+sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl reload caddy
+```
+
+5. `curl -s https://qalifleet.qalibrated.com/api/health` →
+   `{"ok":true,"service":"qalifleet",...}`.
 
 ## Updating
 
