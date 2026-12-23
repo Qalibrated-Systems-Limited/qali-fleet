@@ -1,0 +1,56 @@
+# QaliFleet: its own database and server.
+#
+#   cp deploy/compose.env.example .env.compose   # then fill it in
+#   docker compose --env-file .env.compose up -d --build
+#   docker compose --env-file .env.compose run --rm migrate node scripts/setup.mjs \
+#     --company "Your Company" --admin-name "Your Name" --admin-email you@example.com
+#
+# See deploy/README.md.
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: qalifleet
+      POSTGRES_USER: qalifleet
+      POSTGRES_PASSWORD: ${DB_OWNER_PASSWORD:?set DB_OWNER_PASSWORD}
+      APP_DB_PASSWORD: ${DB_APP_PASSWORD:?set DB_APP_PASSWORD}
+    volumes:
+      - qalifleet-db:/var/lib/postgresql/data
+      - ./deploy/db-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U qalifleet -d qalifleet"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # Applies migrations, then exits. Runs again on every `up`; applied ones are skipped.
+  migrate:
+    build: .
+    image: qalifleet-server
+    command: ["node", "scripts/migrate.mjs"]
+    environment:
+      MIGRATION_DATABASE_URL: postgres://qalifleet:${DB_OWNER_PASSWORD}@db:5432/qalifleet
+      DB_APP_ROLE: qalifleet_app
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:3100}
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  server:
+    image: qalifleet-server
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://qalifleet_app:${DB_APP_PASSWORD}@db:5432/qalifleet
+      AUTH_SECRET: ${AUTH_SECRET:?set AUTH_SECRET}
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:3100}
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${PORT:-3100}:3100"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+volumes:
+  qalifleet-db:

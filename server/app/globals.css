@@ -1,0 +1,39 @@
+/* The QaliFleet office pages. The colours the erp-ui kit reads
+   (components/erp-ui.jsx), in navy and gold. */
+:root {
+  --background: #f0f4f8;
+  --foreground: #1b3a5c;
+  --card: #ffffff;
+  --card-foreground: #1b3a5c;
+  --primary: #1b3a5c;
+  --primary-foreground: #ffffff;
+  --muted: #e8ecf0;
+  --muted-foreground: #64748b;
+  --border: #e2e8f0;
+
+  --erp-navy: #1b3a5c;
+  --erp-gold: #c8960c;
+  --erp-green: #1e6b3c; --erp-green-bg: #dcfce7;
+  --erp-red: #c00000; --erp-red-bg: #fee2e2;
+  --erp-amber: #b8600b; --erp-amber-bg: #fef3c7;
+  --erp-blue: #0070c0; --erp-blue-bg: #eff6ff;
+  --erp-purple: #6a0dad; --erp-purple-bg: #f3e8ff;
+  --erp-navy-ink: #1b3a5c; --erp-navy-bg: #dce8f5;
+  --erp-gold-bg: #fbf0d2;
+  --erp-lgrey: #e8ecf0; --erp-dgrey: #334155;
+  color-scheme: light;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-size: 14px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+input, select, textarea, button { font: inherit; }
+a { color: inherit; }
+:focus-visible { outline: 2px solid var(--erp-gold); outline-offset: 2px; }

@@ -1,0 +1,50 @@
+name: Server
+
+on:
+  push:
+    paths: ["server/**", ".github/workflows/server.yml"]
+  pull_request:
+    paths: ["server/**", ".github/workflows/server.yml"]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci-only
+          POSTGRES_DB: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      # Throwaway credentials for the CI database only.
+      DATABASE_URL: postgres://qalifleet_app:ci-app@localhost:5432/qalifleet_test
+      MIGRATION_DATABASE_URL: postgres://qalifleet:ci-owner@localhost:5432/qalifleet_test
+      TEST_ADMIN_DATABASE_URL: postgres://postgres:ci-only@localhost:5432/qalifleet_test
+      DB_APP_ROLE: qalifleet_app
+      AUTH_SECRET: ci-secret-for-the-qalifleet-server-tests-only
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      - run: npm ci --legacy-peer-deps
+      - name: Database roles
+        run: |
+          psql postgres://postgres:ci-only@localhost:5432/postgres -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE ROLE qalifleet LOGIN PASSWORD 'ci-owner';
+          CREATE ROLE qalifleet_app LOGIN PASSWORD 'ci-app';
+          CREATE DATABASE qalifleet_test OWNER qalifleet;
+          SQL
+      - run: npm run db:migrate
+      - run: npm run typecheck
+      - run: npm test
+      - run: npx next build
